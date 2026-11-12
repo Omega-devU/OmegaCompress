@@ -6,8 +6,9 @@ pub mod probe;
 
 #[allow(unused_imports)]
 pub use anti_inflation::{
-    cancel_media_batch, evaluate_anti_inflation, optimize_media_batch, GuardVerdict,
-    OptimizationStatus, OptimizeBatchResult, OptimizedMediaItem,
+    cancel_media_batch, cleanup_media_temps, cleanup_media_temps_sync, evaluate_anti_inflation,
+    optimize_media_batch, GuardVerdict, OptimizationStatus, OptimizeBatchResult,
+    OptimizedMediaItem,
 };
 #[allow(unused_imports)]
 pub use encoder::{

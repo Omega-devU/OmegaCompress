@@ -87,6 +87,36 @@ fn cancel_registry() -> &'static Arc<CancelRegistry> {
 }
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static PENDING_MEDIA_TEMPS: OnceLock<std::sync::Mutex<Vec<PathBuf>>> = OnceLock::new();
+
+fn pending_media_temps() -> &'static std::sync::Mutex<Vec<PathBuf>> {
+    PENDING_MEDIA_TEMPS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn track_temp_path(path: &Path) {
+    if let Ok(mut guard) = pending_media_temps().lock() {
+        guard.push(path.to_path_buf());
+    }
+}
+
+/// Removes any unfinalized `.omega_tmp_*` files tracked by `optimize_media_batch`.
+pub fn cleanup_media_temps_sync() {
+    if let Ok(mut guard) = pending_media_temps().lock() {
+        for p in guard.drain(..) {
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn cleanup_media_temps() -> Result<(), MediaError> {
+    tokio::task::spawn_blocking(cleanup_media_temps_sync)
+        .await
+        .map_err(|e| MediaError::Execution(format!("cleanup join error: {e}")))?;
+    Ok(())
+}
 
 fn make_temp_path(source_path: &str, temp_dir: Option<&str>, new_ext: &str) -> PathBuf {
     let src = Path::new(source_path);
@@ -117,7 +147,9 @@ fn make_temp_path(source_path: &str, temp_dir: Option<&str>, new_ext: &str) -> P
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let ext = new_ext.trim_start_matches('.');
-    dir.join(format!(".omega_tmp_{pid}_{seq}_{stem}.{ext}"))
+    let path = dir.join(format!(".omega_tmp_{pid}_{seq}_{stem}.{ext}"));
+    track_temp_path(&path);
+    path
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -808,6 +840,7 @@ pub async fn optimize_media_batch(
     options: MediaCompressionOptions,
     temp_dir: Option<String>,
 ) -> Result<OptimizeBatchResult, MediaError> {
+    cleanup_media_temps_sync();
     cancel_registry().cancelled.store(false, Ordering::SeqCst);
 
     if let Some(ref td) = temp_dir {
@@ -859,11 +892,26 @@ pub async fn optimize_media_batch(
         results[idx] = Some(res);
     }
 
-    let finalized: Vec<OptimizedMediaItem> = results.into_iter().flatten().collect();
+    let mut finalized: Vec<OptimizedMediaItem> = results.into_iter().flatten().collect();
+    let cancelled = cancel_registry().cancelled.load(Ordering::SeqCst);
+    if cancelled {
+        cleanup_media_temps_sync();
+        for item in &mut finalized {
+            if item.status == OptimizationStatus::Optimized {
+                item.status = OptimizationStatus::Cancelled;
+                item.output_path = item.original_path.clone();
+                item.final_bytes = item.original_bytes;
+                item.saved_bytes = 0;
+                item.saved_percent = 0.0;
+                item.notice = None;
+                item.error_detail = None;
+            }
+        }
+    }
+
     let total_original_bytes = finalized.iter().map(|i| i.original_bytes).sum();
     let total_final_bytes = finalized.iter().map(|i| i.final_bytes).sum();
     let total_saved_bytes = finalized.iter().map(|i| i.saved_bytes).sum();
-    let cancelled = cancel_registry().cancelled.load(Ordering::SeqCst);
 
     Ok(OptimizeBatchResult {
         items: finalized,
@@ -912,6 +960,19 @@ mod tests {
             evaluate_anti_inflation(1000, 500, false, Some(10.0), Some(10.0), true),
             GuardVerdict::RejectInvalid(_)
         ));
+    }
+
+    #[test]
+    fn cleanup_media_temps_removes_tracked_files_and_clears_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        let tmp_file = make_temp_path(src.to_str().unwrap(), None, "mp4");
+        std::fs::write(&tmp_file, b"partial").unwrap();
+        assert!(tmp_file.exists());
+
+        cleanup_media_temps_sync();
+        assert!(!tmp_file.exists());
+        assert!(pending_media_temps().lock().unwrap().is_empty());
     }
 
     /// Real-binary integration tests against `src-tauri/binaries/` (Windows x86_64).
