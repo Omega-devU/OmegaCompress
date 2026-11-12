@@ -6,36 +6,6 @@
   "permissions": [
     "core:default",
     "dialog:default",
-    "opener:default",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/ffmpeg",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/ffprobe",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/avifenc",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/cwebp",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/7z",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    }
+    "opener:default"
   ]
 }
