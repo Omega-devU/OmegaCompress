@@ -1,0 +1,41 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "hevc",
+      "codec_type": "video",
+      "width": 3840,
+      "height": 2160,
+      "field_order": "progressive",
+      "bit_rate": "25000000",
+      "nb_frames": "3000",
+      "duration": "50.000000",
+      "disposition": {
+        "default": 1,
+        "attached_pic": 0
+      }
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "bit_rate": "192000",
+      "duration": "50.000000",
+      "disposition": {
+        "default": 1,
+        "attached_pic": 0
+      }
+    }
+  ],
+  "chapters": [],
+  "format": {
+    "filename": "uhd.mov",
+    "nb_streams": 2,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "duration": "50.000000",
+    "size": "157500000",
+    "bit_rate": "25200000"
+  }
+}

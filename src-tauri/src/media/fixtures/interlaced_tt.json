@@ -1,0 +1,41 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "mpeg2video",
+      "codec_type": "video",
+      "width": 1920,
+      "height": 1080,
+      "field_order": "tt",
+      "bit_rate": "12000000",
+      "nb_frames": "900",
+      "duration": "30.000000",
+      "disposition": {
+        "default": 1,
+        "attached_pic": 0
+      }
+    },
+    {
+      "index": 1,
+      "codec_name": "ac3",
+      "codec_type": "audio",
+      "channels": 6,
+      "channel_layout": "5.1(side)",
+      "bit_rate": "384000",
+      "duration": "30.000000",
+      "disposition": {
+        "default": 1,
+        "attached_pic": 0
+      }
+    }
+  ],
+  "chapters": [],
+  "format": {
+    "filename": "broadcast.ts",
+    "nb_streams": 2,
+    "format_name": "mpegts",
+    "duration": "30.000000",
+    "size": "48000000",
+    "bit_rate": "12800000"
+  }
+}

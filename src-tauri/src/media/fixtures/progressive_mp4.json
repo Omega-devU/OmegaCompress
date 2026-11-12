@@ -1,0 +1,44 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_type": "video",
+      "width": 1920,
+      "height": 1080,
+      "field_order": "progressive",
+      "bit_rate": "4500000",
+      "nb_frames": "1800",
+      "duration": "60.000000",
+      "disposition": {
+        "default": 1,
+        "attached_pic": 0
+      }
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "bit_rate": "128000",
+      "duration": "60.000000",
+      "disposition": {
+        "default": 1,
+        "attached_pic": 0
+      }
+    }
+  ],
+  "chapters": [
+    { "id": 0, "start_time": "0.000000", "end_time": "30.000000" },
+    { "id": 1, "start_time": "30.000000", "end_time": "60.000000" }
+  ],
+  "format": {
+    "filename": "sample.mp4",
+    "nb_streams": 2,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "duration": "60.000000",
+    "size": "35000000",
+    "bit_rate": "4666666"
+  }
+}
