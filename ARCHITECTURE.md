@@ -33,10 +33,10 @@ O **OmegaCompress** é uma aplicação desktop multiplataforma (Windows, Linux e
 * **Plugins Tauri oficiais permitidos:** `tauri-plugin-shell` (sidecars), `tauri-plugin-dialog` (seletores e modais nativos), `tauri-plugin-opener` (abrir pré-visualizações no app padrão do SO). Crates Rust adicionais permitidas: `serde`/`serde_json`, `tokio`, `tempfile`, `trash` (envio de originais à Lixeira — Seção 8), `thiserror`.
 * **Binários Externos (Tauri Sidecars):** registrados em `src-tauri/tauri.conf.json` → `bundle.externalBin`, com o sufixo de *target triple* exigido pelo Tauri (ex.: `binaries/ffmpeg-x86_64-pc-windows-msvc.exe`, `binaries/ffmpeg-aarch64-apple-darwin`). No macOS são necessários binários `x86_64` **e** `aarch64`.
   1. **`ffmpeg` e `ffprobe`:** Compilações estáticas GPL (*release-full*). Fontes aceitas: Gyan.dev ou BtbN (Windows); BtbN ou John Van Sickle (Linux); OSXExperts/Evermeet (macOS — Evermeet é apenas `x86_64`; para Apple Silicon usar build `arm64`). **Requisito verificável:** `ffmpeg -hide_banner -encoders` deve listar `libsvtav1`, `libvpx-vp9`, `libopus`, `libmp3lame` e, onde aplicável à plataforma, `av1_nvenc`, `av1_qsv`, `av1_amf`. Um build que não liste os encoders de CPU obrigatórios é rejeitado.
-  2. **`avifenc` (libavif ≥ 1.0) e `cwebp` (libwebp ≥ 1.3):** Codificadores oficiais de imagem. São necessários porque os muxers de imagem do FFmpeg **não gravam EXIF/XMP/GPS** em AVIF/WebP, o que violaria a política de metadados (Seção 4.5).
+  2. **`avifenc` (libavif ≥ 1.0) e `cwebp` (libwebp ≥ 1.3):** Codificadores oficiais de imagem. São necessários porque os muxers de imagem do FFmpeg **não gravam EXIF/XMP/GPS** em AVIF/WebP, o que violaria a política de metadados (Seção 4.5). **Nota Crítica (Windows, verificada na Fase 1):** o pacote padrão `libwebp-*-windows-x64.zip` usa WIC e descarta EXIF/XMP mesmo com `-metadata all`; no Windows é **obrigatório** usar o pacote oficial `libwebp-*-windows-x64-no-wic.zip`.
   3. **Motor `.7z`/`.zip` com Zstd:**
-     * **Windows:** `7z.exe` + `7z.dll` do fork **`mcmilk/7-Zip-zstd`** (versão estável mais recente). O `7z.dll` é empacotado como *resource* e precisa ficar na mesma pasta do `7z.exe` no app instalado. **Nota Crítica:** Não utilizar o `7za.exe` / `7zr.exe` do 7-Zip oficial, pois não possuem o método `-m0=zstd`.
-     * **Linux/macOS:** o fork `mcmilk` é exclusivo do Windows. Usar o **`7z` do projeto `p7zip-project/p7zip` (v17.05+, com codecs Zstd)**, que aceita a mesma sintaxe de linha de comando. **⚙️ A CALIBRAR:** a Fase 1 deve comprovar paridade de CLI (`-m0=zstd`, `-mx=3..19`, `-mhe=on`, `-mem=AES256`, `l -slt`). Se não houver paridade, a alternativa aprovada é a crate Rust `sevenz-rust2` (features `zstd` + `aes256`) para `.7z`, mantendo o sidecar para `.zip` — a decisão deve ser registrada em `docs/sidecars.md`.
+     * **Windows:** `7z.exe` + `7z.dll` do fork **`mcmilk/7-Zip-zstd`** (v26.05 ZS v1.5.7 R1 verificada em `docs/sidecars.md`). O `7z.dll` é empacotado como *resource* e precisa ficar na mesma pasta do `7z.exe` no app instalado. **Nota Crítica:** Não utilizar o `7za.exe` / `7zr.exe` do 7-Zip oficial, pois não possuem o método `-m0=zstd`.
+     * **Linux/macOS:** usar `p7zip-project/p7zip` (v17.05+, com codecs Zstd) ou o binário `7zz` Linux do próprio `mcmilk/7-Zip-zstd`, conforme documentado em `docs/sidecars.md`.
 * **Licenciamento:** os builds de FFmpeg são GPL e o 7-Zip é LGPL (+ restrição unRAR). O instalador deve incluir os textos de licença e a indicação das fontes de cada sidecar (`THIRD_PARTY_LICENSES.md`).
 
 ---
@@ -120,7 +120,7 @@ Antes de exibir o painel de opções, o backend executa o `ffprobe` com saída J
 2. **Proteção Progressiva Anti-Cintilação:** Se `field_order` for `progressive` (ou ausente/`unknown`), **nenhum filtro de desentrelaçamento (`decomb`, `yadif`, `bwdif`) será incluído**. Se for comprovadamente entrelaçado (`tt`, `bb`, `tb`, `bt`), inclui-se apenas `bwdif=mode=send_frame:parity=auto:deint=interlaced`.
 3. **Pré-Filtro de Estabilização de Ruído:** Incluir por padrão `hqdn3d=1.5:1.5:3:3` (aplicado após a escala, para custar menos CPU) para evitar que o encoder gaste bits codificando granulação digital. No Modo Avançado, um toggle `[x] Redução leve de ruído` permite desativá-lo.
 4. **Ajuste Psicovisual Estável:** No `libsvtav1`, fixar `-svtav1-params tune=2` (otimização SSIM, que impede o colapso de texturas em movimento).
-5. **Profundidade de Cor:** Saída AV1 em `-pix_fmt yuv420p10le` (10 bits reduz *banding* e melhora a compressão; suportado pelo perfil *Main* do AV1). Na GPU, `p010le` quando o encoder suportar; senão `yuv420p`. As tags de cor da origem (`color_primaries`, `color_trc`, `colorspace`) são preservadas; não há *tone mapping*.
+5. **Profundidade de Cor:** Saída AV1 na CPU em `-pix_fmt yuv420p10le` (10 bits reduz *banding* e melhora a compressão; suportado pelo perfil *Main* do AV1). Na GPU (`av1_nvenc`, `av1_qsv`, `av1_amf`), usar `-pix_fmt p010le` (10 bits) com fallback 8 bits `nv12` (`av1_qsv` não aceita `yuv420p`). As tags de cor da origem (`color_primaries`, `color_trc`, `colorspace`) são preservadas; não há *tone mapping*.
 6. **Teto Dinâmico de Segurança (VBV Cap):** Limitar picos usando como referência a taxa de vídeo alvo (VBR) ou a taxa de vídeo original (CRF):
    * `libsvtav1` e GPU: `-maxrate <1.6×ref>k -bufsize <3.0×ref>k` (no SVT-AV1 isto ativa o *capped CRF*).
    * `libvpx-vp9`: no modo de qualidade o teto é expresso por `-b:v <1.6×ref>k` junto com `-crf` (*constrained quality*), pois `-b:v 0` + `-maxrate` não é suportado.
@@ -178,11 +178,11 @@ A escala é sempre calculada em Rust (dimensões explícitas e **pares**, exigê
 
 **Tradução da "qualidade de referência" para cada encoder de GPU** (cada encoder tem flags e escalas próprias; não existe `-cq` universal):
 
-| Encoder | Modo de qualidade constante | Observação |
+| Encoder | Modo de qualidade constante | Observação (verificada em `docs/sidecars.md`) |
 | :--- | :--- | :--- |
-| `av1_nvenc` | `-preset p5 -rc vbr -cq <N> -b:v 0` | `-cq` só tem efeito com `-rc vbr`. |
-| `av1_qsv` | `-preset medium -global_quality <N>` | Modo ICQ. |
-| `av1_amf` | `-quality balanced -rc cqp -qp_i <N'> -qp_p <N'>` | A escala de QP do AV1 no AMF pode ser 0–255; `N'` deve ser derivado de `N` por calibração. |
+| `av1_nvenc` | `-preset p5 -tune hq -rc vbr -cq <N> -b:v 0` | `-cq` (0..63) só tem efeito com `-rc vbr`. |
+| `av1_qsv` | `-preset medium -global_quality <N>` | Modo ICQ; exige `-pix_fmt p010le` ou `nv12` (não aceita `yuv420p`). |
+| `av1_amf` | `-quality balanced -rc cqp -qp_i <N'> -qp_p <N'> -qp_b <N'>` | Escala de `-qp_i`/`-qp_p`/`-qp_b` é 0–255 (`N' = round(N * 4)` para mapear a referência 28–40 na faixa ~112–160, documentado em `docs/calibracao.md`). |
 
 A Fase 1 deve registrar as faixas reais com `ffmpeg -h encoder=<nome>`; a Fase 3 calibra os valores para que cada perfil de GPU tenha qualidade visual comparável ao perfil equivalente da CPU.
 
@@ -200,7 +200,7 @@ Aplicado tanto a arquivos de áudio autônomos quanto às faixas de áudio inter
   * **Níveis MP3:** Baixa Comp.: `192k` | Média: `128k` | Alta Comp.: `96k` (escala por canais idem).
 * **Metadados de Áudio:** Mantém tags (Artista, Álbum, Capa, Ano) por padrão (`-map_metadata 0`). No Modo Avançado, permite limpar tags (`-map_metadata -1`).
   * **Capa embutida — MP3:** `-map 0:a -map 0:v? -c:v copy -disposition:v attached_pic`.
-  * **Capa embutida — Opus/Ogg:** o muxer Ogg do FFmpeg pode não gravar capas como stream de vídeo. **⚙️ A CALIBRAR:** se o build empacotado não suportar, o Rust gera a tag `METADATA_BLOCK_PICTURE` (bloco *picture* FLAC em base64) e a passa via `-metadata`. Se nem isso for possível, a interface exibe o aviso "Capa não pôde ser mantida" — nunca descarta em silêncio.
+  * **Capa embutida — Opus/Ogg:** verificado na Fase 1 (`docs/sidecars.md` §3e) que o muxer Ogg/Opus do FFmpeg 9.0.2 rejeita streams de vídeo (`attached_pic` falha com `exit=-22: Unsupported codec id`). Portanto, para `.opus` o Rust extrai a capa da origem e gera a tag Vorbis `METADATA_BLOCK_PICTURE` (bloco *picture* FLAC tipo 3 codificado em base64) passada via `-metadata:s:a:0 METADATA_BLOCK_PICTURE=<base64>` (com `-map 0:a` sem `-map 0:v`). Se a extração da capa falhar, a interface exibe o aviso *"Capa não pôde ser mantida"* — nunca descarta em silêncio.
 
 ### 4.5. Motor de Imagem (`🖼️ Imagem`)
 
@@ -268,7 +268,9 @@ Acionado diretamente para lotes sem mídia, quando o usuário recusa otimizar m�
 * **Criptografia Simples (Sim / Não):**
   * **`.7z`:** solicita senha (com confirmação) e aplica **AES-256** com ocultação completa da árvore de arquivos (`-p<SENHA> -mhe=on`), garantindo que os nomes dos arquivos internos não sejam legíveis antes da descriptografia.
   * **`.zip`:** é **obrigatório** usar `-mem=AES256` (sem isso o 7-Zip usa o ZipCrypto, que é fraco). A interface avisa: *"No formato .zip os nomes dos arquivos continuam visíveis, e o Explorador do Windows não abre ZIP com AES-256."*
-  * **Senha na linha de comando:** a senha passada em `-p` fica visível para outros processos locais. A Fase 4 deve testar se o sidecar aceita a senha por stdin (`-p` sem valor + escrita no stdin); se aceitar, essa é a forma obrigatória. A senha nunca é registrada em logs.
+  * **Passagem segura de senha via stdin (verificada na Fase 1, `docs/sidecars.md` §3c.5):**
+    * **Na criação (`7z a`):** passar a flag `-p` **sem valor** e escrever `<SENHA>\n<SENHA>\n` (senha + confirmação) no `stdin` do processo filho, fechando o `stdin` em seguida.
+    * **Na listagem/extração (`7z l -slt` / `7z x`):** **omitir** a flag `-p` (pois `-p` vazio na leitura é interpretado como senha vazia `""` e falha com `exit=2`) e, quando houver senha informada pelo usuário, escrever `<SENHA>\n` no `stdin`. Quando não houver senha ainda (inspeção inicial), fechar o `stdin` imediatamente (nulo), fazendo o `7z` falhar em ~100 ms (`exit=255` / `Enter password`) se o cabeçalho estiver criptografado (`-mhe=on`). A senha nunca é passada na linha de comando nem registrada em logs.
 
 ---
 
