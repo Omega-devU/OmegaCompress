@@ -1,0 +1,11 @@
+# Fetched sidecar binaries are not committed; use scripts/fetch-sidecars.ps1 or scripts/fetch-sidecars.sh
+*.exe
+*.dll
+*.dylib
+*.so
+ffmpeg-*
+ffprobe-*
+avifenc-*
+cwebp-*
+7z-*
+7z
