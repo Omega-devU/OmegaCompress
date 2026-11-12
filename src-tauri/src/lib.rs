@@ -95,6 +95,7 @@ pub fn run() {
             media::estimate::estimate_batch,
             media::anti_inflation::optimize_media_batch,
             media::anti_inflation::cancel_media_batch,
+            media::anti_inflation::cleanup_media_temps,
             archive::destination::finalize_batch_output,
             archive::browser::inspect_archive,
             archive::browser::extract_archive,
@@ -107,6 +108,7 @@ pub fn run() {
     app.run(|_app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
             archive::cleanup_preview_temp_sync();
+            media::anti_inflation::cleanup_media_temps_sync();
         }
     });
 }

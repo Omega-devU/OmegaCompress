@@ -196,6 +196,10 @@ export async function cancelMediaBatch(): Promise<void> {
   return invoke<void>("cancel_media_batch");
 }
 
+export async function cleanupMediaTemps(): Promise<void> {
+  return invoke<void>("cleanup_media_temps");
+}
+
 export async function finalizeBatchOutput(
   items: OptimizedItemResult[],
   packConfig: ArchivePackConfig | null,

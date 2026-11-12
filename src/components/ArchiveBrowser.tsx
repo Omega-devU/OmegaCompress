@@ -145,6 +145,10 @@ export function ArchiveBrowser({
     () => (listing ? buildRowsAtPath(listing.entries, currentDir) : []),
     [listing, currentDir],
   );
+  const nonDirCount = useMemo(
+    () => listing?.entries.filter((e) => !e.is_dir).length ?? 0,
+    [listing],
+  );
 
   const breadcrumbs = currentDir ? currentDir.split("/") : [];
 
@@ -321,7 +325,9 @@ export function ArchiveBrowser({
           <tbody className="divide-y divide-slate-100 dark:divide-zinc-800/80">
             {rows.map((row) => {
               const isSolidUnknown =
-                listing?.is_solid || row.packedSize == null || row.isDir;
+                (Boolean(listing?.is_solid) && nonDirCount > 1) ||
+                row.packedSize == null ||
+                row.isDir;
               return (
                 <tr
                   key={row.fullPath}

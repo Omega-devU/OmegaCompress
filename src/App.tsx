@@ -2,6 +2,7 @@ import { CheckCircle2, RotateCcw, Shield } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
   cancelMediaBatch,
+  cleanupMediaTemps,
   cleanupPreviewTemp,
   collectInputFiles,
   detectGpu,
@@ -102,6 +103,7 @@ export function App() {
   const [mediaConfig, setMediaConfig] = useState<MediaConfig>(() => defaultMediaConfig([]));
   const [archiveConfig, setArchiveConfig] = useState<ArchivePackConfig>(defaultArchiveConfig);
   const [wantPack, setWantPack] = useState<boolean>(false);
+  const [cameFromExecution, setCameFromExecution] = useState<boolean>(false);
 
   // Entry / triage loading state
   const [probing, setProbing] = useState(false);
@@ -192,11 +194,13 @@ export function App() {
     if (browserArchivePath) {
       cleanupPreviewTemp().catch(() => {});
     }
+    cleanupMediaTemps().catch(() => {});
     setScreen("entry");
     setFiles([]);
     setMediaConfig(defaultMediaConfig(gpuEncoders));
     setArchiveConfig(defaultArchiveConfig());
     setWantPack(false);
+    setCameFromExecution(false);
     setEntryError(null);
     setProbeProgressText(null);
     setEstimate(null);
@@ -325,6 +329,7 @@ export function App() {
             })),
           );
           setWantPack(true);
+          setCameFromExecution(false);
           setScreen("archive_config");
         } else {
           setScreen("triage");
@@ -362,6 +367,7 @@ export function App() {
       })),
     );
     setWantPack(true);
+    setCameFromExecution(false);
     setScreen("archive_config");
   }
 
@@ -503,10 +509,12 @@ export function App() {
             onCancel={() => cancelMediaBatch().catch(() => {})}
             onChoosePack={() => {
               setWantPack(true);
+              setCameFromExecution(true);
               setScreen("archive_config");
             }}
             onChooseLoose={() => {
               setWantPack(false);
+              setCameFromExecution(true);
               setScreen("destination");
             }}
             onReset={resetAll}
@@ -519,8 +527,12 @@ export function App() {
             config={archiveConfig}
             onChange={setArchiveConfig}
             onBack={() => {
-              const hasMedia = files.some((f) => f.probe.category !== "Other");
-              setScreen(hasMedia ? "triage" : "entry");
+              if (cameFromExecution) {
+                setScreen("executing");
+              } else {
+                const hasMedia = files.some((f) => f.probe.category !== "Other");
+                setScreen(hasMedia ? "triage" : "entry");
+              }
             }}
             onContinue={() => setScreen("destination")}
           />
