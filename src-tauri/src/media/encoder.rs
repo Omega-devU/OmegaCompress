@@ -334,7 +334,7 @@ pub fn build_video_ffmpeg_args(
                 }
                 _ => {
                     let gq = gpu_ref_quality(video_opts.rate_control);
-                    args.extend(["-global_quality".to_string(), gq.to_string()]);
+                    args.extend(["-global_quality:v".to_string(), gq.to_string()]);
                 }
             }
             args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
@@ -424,7 +424,7 @@ pub fn build_video_ffmpeg_args(
                 }
                 _ => {
                     let gq = hevc_ref_quality(video_opts.rate_control);
-                    args.extend(["-global_quality".to_string(), gq.to_string()]);
+                    args.extend(["-global_quality:v".to_string(), gq.to_string()]);
                 }
             }
             args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
@@ -947,7 +947,7 @@ mod tests {
         let mut qsv = base_video_opts();
         qsv.codec = VideoCodec::Av1Qsv;
         let qsv_args = build_video_ffmpeg_args(&info, "tmp.mp4", &qsv, &base_audio_opts(), false);
-        assert!(qsv_args.windows(2).any(|w| w == ["-global_quality", "34"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-global_quality:v", "34"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
 
         let mut amf = base_video_opts();
@@ -996,7 +996,7 @@ mod tests {
             build_video_ffmpeg_args(&mp4_info, "tmp.mp4", &qsv, &base_audio_opts(), true);
         assert!(qsv_args.windows(2).any(|w| w == ["-c:v", "hevc_qsv"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-preset", "medium"]));
-        assert!(qsv_args.windows(2).any(|w| w == ["-global_quality", "24"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-global_quality:v", "24"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
 
