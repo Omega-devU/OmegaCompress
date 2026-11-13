@@ -21,11 +21,10 @@ export function LossyWarningModal({ open, onCancel, onConfirm }: LossyWarningMod
           </div>
           <div className="space-y-1.5">
             <h2 className="text-lg font-semibold text-slate-900 dark:text-zinc-100">
-              Aviso de Compressão Lossy
+              Aviso de Otimização de Mídia
             </h2>
             <p className="text-sm text-slate-600 dark:text-zinc-300 leading-relaxed">
-              A otimização de mídia utiliza codificação perceptual (<em>lossy</em>) para reduzir
-              drasticamente o tamanho dos arquivos mantendo a fidelidade visual/sonora.
+              A otimização inteligente de mídia reduz drasticamente o tamanho de vídeos, imagens e áudios mantendo a qualidade visual e sonora.
             </p>
             <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
               Seus metadados (EXIF, GPS, datas, capítulos) são preservados por padrão, e a Trava

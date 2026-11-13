@@ -39,27 +39,26 @@ export interface InputFileItem {
   path: string;
   relativePath: string;
   probe: ProbeResult;
+  included: boolean;
 }
 
 export type QualityTier = "low" | "medium" | "high";
-export type VideoCodecChoice = "av1_cpu" | "av1_gpu" | "vp9";
+export type VideoCodecFamily = "av1" | "hevc" | "vp9";
 export type VideoRateMode = "crf" | "vbr";
-export type AudioCodecChoice = "opus" | "mp3";
-export type ImageCodecChoice = "avif" | "webp";
 
 export interface MediaConfig {
   mode: "basic" | "advanced";
   video: {
     enabled: boolean;
+    codecFamily: VideoCodecFamily;
     tier: QualityTier;
     scaleMode: ScaleMode;
-    useLegacyVp9: boolean;
     preferGpu: boolean;
     selectedGpuEncoder: string | null;
     rateMode: VideoRateMode;
-    crfValue: number; // SVT-AV1: 28..48, VP9: 30..42, GPU: 28..40
+    crfValue: number; // AV1 CPU: 28..48, AV1 GPU: 28..40, HEVC: 20..36, VP9: 30..42
     vbrKbps: number;
-    preset: number; // SVT-AV1: 5..9 (default 7), VP9 cpu-used: 2..4
+    preset: number; // SVT-AV1 / x265: 5..9 (default 7), VP9: 2..4
     denoise: boolean;
     stripMetadata: boolean;
   };
@@ -109,12 +108,14 @@ export type OptimizationItemStatus =
   | "kept_original"
   | "passthrough"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "document_included";
 
 export interface OptimizedItemResult {
   originalPath: string;
   relativePath: string;
   outputPath: string;
+  category: Category;
   originalBytes: number;
   outputBytes: number;
   savedBytes: number;
@@ -125,15 +126,19 @@ export interface OptimizedItemResult {
   errorDetail?: string | null;
 }
 
+export type ArchiveFormat = "zst" | "7z" | "7z_lzma2" | "zip";
+
 export interface ArchivePackConfig {
   mode: "basic" | "advanced";
-  format: "7z" | "zip";
-  level: number; // 7z: 3..19 (basic 3, 7, 15); zip: 5
+  format: ArchiveFormat;
+  level: number; // zst/7z: 3..19 (default 7), 7z_lzma2: 1..9 (default 5), zip: 5
   encrypt: boolean;
   password: string;
   passwordConfirm: string;
   archiveName: string;
 }
+
+export type DestinationKind = "another_folder" | "rename_omega" | "replace_originals";
 
 export type DestinationMode =
   | { mode: "another_folder"; target_dir: string }
@@ -148,6 +153,7 @@ export interface FinalizeItemResult {
 
 export interface FinalizeResult {
   archive_path?: string | null;
+  archive_size_bytes?: number | null;
   items: FinalizeItemResult[];
 }
 
@@ -170,12 +176,13 @@ export interface ArchiveListing {
   format: string | null;
 }
 
-export type AppScreen =
+export type ThemeMode = "system" | "light" | "dark";
+
+export type AppTab =
   | "entry"
-  | "triage"
   | "media"
-  | "executing"
-  | "archive_config"
-  | "destination"
-  | "done"
-  | "browser";
+  | "output"
+  | "status"
+  | "browser"
+  | "settings"
+  | "about";

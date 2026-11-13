@@ -1,5 +1,18 @@
-import { CheckCircle2, RotateCcw, Shield } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { openPath } from "@tauri-apps/plugin-opener";
+import {
+  AlertTriangle,
+  BarChart3,
+  Film,
+  FolderInput,
+  Info,
+  PackageOpen,
+  Play,
+  Save,
+  Settings,
+  Shield,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   cancelMediaBatch,
   cleanupMediaTemps,
@@ -10,36 +23,46 @@ import {
   extractArchive,
   finalizeBatchOutput,
   inspectArchive,
+  matchingGpuEncoders,
   onArchiveProgress,
   onMediaProgress,
   optimizeMediaBatch,
   previewArchiveEntry,
   probeFile,
+  resolveEffectivePackFormat,
 } from "./api";
+import { AboutTab } from "./components/AboutTab";
 import { ArchiveBrowser } from "./components/ArchiveBrowser";
-import { ArchivePanel } from "./components/ArchivePanel";
-import { DestinationPanel } from "./components/DestinationPanel";
-import { DropZone } from "./components/DropZone";
-import { ExecutionView } from "./components/ExecutionView";
+import { EntryTab } from "./components/EntryTab";
 import { LossyWarningModal } from "./components/LossyWarningModal";
-import { MediaPanel } from "./components/MediaPanel";
-import { TriageScreen } from "./components/TriageScreen";
+import { MediaTab } from "./components/MediaTab";
+import { OutputTab } from "./components/OutputTab";
+import { SettingsTab } from "./components/SettingsTab";
+import { StatusTab } from "./components/StatusTab";
 import {
-  AppScreen,
+  AppTab,
   ArchiveListing,
   ArchivePackConfig,
-  ArchiveProgressEvent,
   BatchEstimate,
+  DestinationKind,
   DestinationMode,
   FinalizeResult,
   InputFileItem,
   MediaConfig,
-  MediaProgressEvent,
   OptimizedItemResult,
+  ThemeMode,
 } from "./types";
-import { getBasename, isArchivePath } from "./utils/format";
+import {
+  formatBytes,
+  getBasename,
+  getParentDir,
+  isArchivePath,
+  joinPath,
+} from "./utils/format";
 
 const LOSSY_WARNING_STORAGE_KEY = "omegacompress_hide_lossy_warning";
+const THEME_STORAGE_KEY = "omegacompress_theme";
+const DEFAULT_DIR_STORAGE_KEY = "omegacompress_default_output_dir";
 
 function parseCommandError(err: unknown): { code: string | null; message: string } {
   if (typeof err === "object" && err !== null && "message" in err) {
@@ -53,17 +76,18 @@ function parseCommandError(err: unknown): { code: string | null; message: string
 }
 
 function defaultMediaConfig(gpuEncoders: string[]): MediaConfig {
+  const av1Gpus = matchingGpuEncoders(gpuEncoders, "av1");
   return {
     mode: "basic",
     video: {
       enabled: true,
+      codecFamily: "av1",
       tier: "medium",
       scaleMode: "Original",
-      useLegacyVp9: false,
-      preferGpu: gpuEncoders.length > 0,
-      selectedGpuEncoder: gpuEncoders[0] ?? null,
+      preferGpu: av1Gpus.length > 0,
+      selectedGpuEncoder: av1Gpus[0] ?? null,
       rateMode: "crf",
-      crfValue: 40,
+      crfValue: 36,
       vbrKbps: 2000,
       preset: 7,
       denoise: true,
@@ -87,7 +111,7 @@ function defaultMediaConfig(gpuEncoders: string[]): MediaConfig {
 function defaultArchiveConfig(): ArchivePackConfig {
   return {
     mode: "basic",
-    format: "7z",
+    format: "zst",
     level: 7,
     encrypt: false,
     password: "",
@@ -97,129 +121,164 @@ function defaultArchiveConfig(): ArchivePackConfig {
 }
 
 export function App() {
-  const [screen, setScreen] = useState<AppScreen>("entry");
-  const [gpuEncoders, setGpuEncoders] = useState<string[]>([]);
-  const [files, setFiles] = useState<InputFileItem[]>([]);
-  const [mediaConfig, setMediaConfig] = useState<MediaConfig>(() => defaultMediaConfig([]));
-  const [archiveConfig, setArchiveConfig] = useState<ArchivePackConfig>(defaultArchiveConfig);
-  const [wantPack, setWantPack] = useState<boolean>(false);
-  const [cameFromExecution, setCameFromExecution] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<AppTab>("entry");
 
-  // Entry / triage loading state
+  // Preferences
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark" || saved === "system") return saved;
+    return "system";
+  });
+  const [defaultOutputDir, setDefaultOutputDir] = useState<string>(
+    () => localStorage.getItem(DEFAULT_DIR_STORAGE_KEY) ?? "",
+  );
+  const [hideLossyWarning, setHideLossyWarning] = useState<boolean>(
+    () => localStorage.getItem(LOSSY_WARNING_STORAGE_KEY) === "1",
+  );
+
+  // Hardware detection
+  const [gpuEncoders, setGpuEncoders] = useState<string[]>([]);
+  const [gpuLoading, setGpuLoading] = useState(false);
+
+  // Input queue
+  const [files, setFiles] = useState<InputFileItem[]>([]);
   const [probing, setProbing] = useState(false);
   const [probeProgressText, setProbeProgressText] = useState<string | null>(null);
   const [entryError, setEntryError] = useState<string | null>(null);
 
-  // Lossy warning modal
-  const [lossyModalOpen, setLossyModalOpen] = useState(false);
-
-  // Live estimation
+  // Media & Output configuration
+  const [mediaConfig, setMediaConfig] = useState<MediaConfig>(() => defaultMediaConfig([]));
   const [estimate, setEstimate] = useState<BatchEstimate | null>(null);
   const [estimating, setEstimating] = useState(false);
 
-  // Media execution
-  const [optimizing, setOptimizing] = useState(false);
-  const [mediaProgress, setMediaProgress] = useState<MediaProgressEvent | null>(null);
-  const [completedMediaCount, setCompletedMediaCount] = useState(0);
-  const [optimizedResults, setOptimizedResults] = useState<OptimizedItemResult[]>([]);
+  const [wantPack, setWantPack] = useState(false);
+  const [packConfig, setPackConfig] = useState<ArchivePackConfig>(defaultArchiveConfig);
+  const [destinationKind, setDestinationKind] = useState<DestinationKind>("another_folder");
+  const [customTargetDir, setCustomTargetDir] = useState("");
+
+  // Execution state
+  const [execStage, setExecStage] = useState<
+    "idle" | "media" | "finalizing" | "done" | "cancelled" | "error"
+  >("idle");
+  const [execResults, setExecResults] = useState<OptimizedItemResult[]>([]);
+  const [finalizeResult, setFinalizeResult] = useState<FinalizeResult | null>(null);
+  const [currentMediaPath, setCurrentMediaPath] = useState<string | null>(null);
+  const [currentMediaPercent, setCurrentMediaPercent] = useState(0);
+  const [mediaCompletedCount, setMediaCompletedCount] = useState(0);
+  const [mediaTotalCount, setMediaTotalCount] = useState(0);
+  const [archivePercent, setArchivePercent] = useState(0);
   const [execError, setExecError] = useState<string | null>(null);
 
-  // Destination & packing
-  const [finalizing, setFinalizing] = useState(false);
-  const [archiveProgress, setArchiveProgress] = useState<ArchiveProgressEvent | null>(null);
-  const [destError, setDestError] = useState<string | null>(null);
+  // Modals
+  const [lossyModalOpen, setLossyModalOpen] = useState(false);
+  const [confirmReplaceModalOpen, setConfirmReplaceModalOpen] = useState(false);
   const [trashUnavailablePrompt, setTrashUnavailablePrompt] = useState(false);
-  const [finalizeResult, setFinalizeResult] = useState<FinalizeResult | null>(null);
+  const lastMergedResultsRef = useRef<OptimizedItemResult[]>([]);
 
-  // Archive Browser
+  // Archive Browser state
   const [browserArchivePath, setBrowserArchivePath] = useState<string | null>(null);
-  const [browserPassword, setBrowserPassword] = useState<string | null>(null);
   const [browserListing, setBrowserListing] = useState<ArchiveListing | null>(null);
-  const [browserLoading, setBrowserLoading] = useState(false);
+  const [browserPassword, setBrowserPassword] = useState<string | null>(null);
   const [browserPasswordRequired, setBrowserPasswordRequired] = useState(false);
   const [browserPasswordError, setBrowserPasswordError] = useState<string | null>(null);
+  const [browserLoading, setBrowserLoading] = useState(false);
   const [browserStatus, setBrowserStatus] = useState<string | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
 
-  // Background GPU detection on startup (cached in Rust)
+  // Theme application (.dark class on <html>)
   useEffect(() => {
+    localStorage.setItem(THEME_STORAGE_KEY, theme);
+    const root = document.documentElement;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+
+    const apply = () => {
+      const shouldDark = theme === "dark" || (theme === "system" && mq.matches);
+      root.classList.toggle("dark", shouldDark);
+    };
+
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [theme]);
+
+  // Persist default output dir & lossy warning flag
+  useEffect(() => {
+    localStorage.setItem(DEFAULT_DIR_STORAGE_KEY, defaultOutputDir);
+  }, [defaultOutputDir]);
+
+  useEffect(() => {
+    if (hideLossyWarning) {
+      localStorage.setItem(LOSSY_WARNING_STORAGE_KEY, "1");
+    } else {
+      localStorage.removeItem(LOSSY_WARNING_STORAGE_KEY);
+    }
+  }, [hideLossyWarning]);
+
+  const refreshGpu = useCallback(() => {
+    setGpuLoading(true);
     detectGpu()
       .then((encoders) => {
         setGpuEncoders(encoders);
+        const av1Gpus = matchingGpuEncoders(encoders, "av1");
         setMediaConfig((prev) => ({
           ...prev,
           video: {
             ...prev.video,
-            preferGpu: encoders.length > 0,
-            selectedGpuEncoder: encoders[0] ?? null,
+            preferGpu:
+              prev.video.codecFamily === "av1"
+                ? av1Gpus.length > 0
+                : prev.video.preferGpu,
+            selectedGpuEncoder:
+              prev.video.selectedGpuEncoder ?? av1Gpus[0] ?? null,
           },
         }));
       })
-      .catch(() => {
-        setGpuEncoders([]);
-      });
+      .catch(() => {})
+      .finally(() => setGpuLoading(false));
   }, []);
 
-  // Cleanup preview temp on unmount
   useEffect(() => {
-    return () => {
-      cleanupPreviewTemp().catch(() => {});
-    };
-  }, []);
+    refreshGpu();
+  }, [refreshGpu]);
 
-  // Debounced live size estimation when on MediaPanel
+  // Debounced real-time estimation
   useEffect(() => {
-    if (screen !== "media" || files.length === 0) return;
-    let active = true;
-    const timer = setTimeout(() => {
-      setEstimating(true);
-      estimateBatch(files, mediaConfig)
+    if (files.length === 0) {
+      setEstimate(null);
+      return;
+    }
+
+    let cancelled = false;
+    setEstimating(true);
+    const timer = window.setTimeout(() => {
+      estimateBatch(files, mediaConfig, gpuEncoders)
         .then((res) => {
-          if (active) setEstimate(res);
+          if (!cancelled) setEstimate(res);
         })
         .catch(() => {
-          if (active) setEstimate(null);
+          if (!cancelled) setEstimate(null);
         })
         .finally(() => {
-          if (active) setEstimating(false);
+          if (!cancelled) setEstimating(false);
         });
-    }, 150);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [screen, files, mediaConfig]);
+    }, 250);
 
-  const resetAll = useCallback(() => {
-    if (browserArchivePath) {
-      cleanupPreviewTemp().catch(() => {});
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [files, mediaConfig, gpuEncoders]);
+
+  // Keep destination valid when toggling wantPack (hide rename_omega when packing)
+  const handleChangeWantPack = useCallback((nextWantPack: boolean) => {
+    setWantPack(nextWantPack);
+    if (nextWantPack) {
+      setDestinationKind((prev) => (prev === "rename_omega" ? "another_folder" : prev));
     }
-    cleanupMediaTemps().catch(() => {});
-    setScreen("entry");
-    setFiles([]);
-    setMediaConfig(defaultMediaConfig(gpuEncoders));
-    setArchiveConfig(defaultArchiveConfig());
-    setWantPack(false);
-    setCameFromExecution(false);
-    setEntryError(null);
-    setProbeProgressText(null);
-    setEstimate(null);
-    setOptimizedResults([]);
-    setExecError(null);
-    setDestError(null);
-    setTrashUnavailablePrompt(false);
-    setFinalizeResult(null);
-    setBrowserArchivePath(null);
-    setBrowserPassword(null);
-    setBrowserListing(null);
-    setBrowserPasswordRequired(false);
-    setBrowserPasswordError(null);
-    setBrowserStatus(null);
-    setBrowserError(null);
-  }, [browserArchivePath, gpuEncoders]);
+  }, []);
 
   const openInBrowser = useCallback(async (archivePath: string, password: string | null) => {
-    setScreen("browser");
+    setActiveTab("browser");
     setBrowserArchivePath(archivePath);
     setBrowserLoading(true);
     setBrowserError(null);
@@ -258,43 +317,68 @@ export function App() {
     }
   }, []);
 
-  const handlePathsSelected = useCallback(
+  const handlePickArchiveInBrowser = useCallback(async () => {
+    const selected = await open({
+      multiple: false,
+      title: "Abrir Pacote Compactado",
+      filters: [
+        {
+          name: "Pacotes Suportados",
+          extensions: ["7z", "zip", "zst", "tzst"],
+        },
+      ],
+    });
+    if (typeof selected === "string" && selected.length > 0) {
+      await openInBrowser(selected, null);
+    }
+  }, [openInBrowser]);
+
+  const handlePathsAdded = useCallback(
     async (rawPaths: string[]) => {
       if (rawPaths.length === 0) return;
       setEntryError(null);
 
-      // Single .7z or .zip file -> open directly in Simple Package Browser (Sec 9)
-      if (rawPaths.length === 1 && isArchivePath(rawPaths[0])) {
+      // Single archive dropped when queue is empty (or while on Browser tab) -> open in Browser
+      if (
+        rawPaths.length === 1 &&
+        isArchivePath(rawPaths[0]) &&
+        (files.length === 0 || activeTab === "browser")
+      ) {
         await openInBrowser(rawPaths[0], null);
         return;
       }
 
       setProbing(true);
-      setProbeProgressText("Listando arquivos...");
+      setProbeProgressText("Listando novos arquivos...");
       try {
         const collected = await collectInputFiles(rawPaths);
         if (collected.length === 0) {
           setEntryError("Nenhum arquivo encontrado nos caminhos selecionados.");
-          setProbing(false);
-          setProbeProgressText(null);
           return;
         }
 
-        const probed: InputFileItem[] = [];
-        for (let i = 0; i < collected.length; i++) {
-          const item = collected[i];
+        const existingPaths = new Set(files.map((f) => f.path));
+        const newCollected = collected.filter((c) => !existingPaths.has(c.path));
+        if (newCollected.length === 0) {
+          return;
+        }
+
+        const probedNew: InputFileItem[] = [];
+        for (let i = 0; i < newCollected.length; i++) {
+          const item = newCollected[i];
           setProbeProgressText(
-            `Inspecionando (${i + 1}/${collected.length}): ${getBasename(item.path)}`,
+            `Analisando (${i + 1}/${newCollected.length}): ${getBasename(item.path)}`,
           );
           try {
             const res = await probeFile(item.path);
-            probed.push({
+            probedNew.push({
               path: item.path,
               relativePath: item.relative_path,
               probe: res,
+              included: true,
             });
           } catch {
-            probed.push({
+            probedNew.push({
               path: item.path,
               relativePath: item.relative_path,
               probe: {
@@ -307,308 +391,441 @@ export function App() {
                 chapters: 0,
                 category: "Other",
               },
+              included: true,
             });
           }
         }
 
-        setFiles(probed);
-        const hasMedia = probed.some((f) => f.probe.category !== "Other");
-        if (!hasMedia) {
-          // Docs-only -> skip straight to General Compression Engine (Sec 3)
-          setOptimizedResults(
-            probed.map((f) => ({
-              originalPath: f.path,
-              relativePath: f.relativePath,
-              outputPath: f.path,
-              originalBytes: f.probe.size_bytes,
-              outputBytes: f.probe.size_bytes,
-              savedBytes: 0,
-              savedPercent: 0,
-              status: "passthrough",
-              badge: "Documento / Arquivo geral",
-            })),
-          );
-          setWantPack(true);
-          setCameFromExecution(false);
-          setScreen("archive_config");
-        } else {
-          setScreen("triage");
+        setFiles((prev) => [...prev, ...probedNew]);
+
+        if (probedNew.some((item) => item.probe.category === "Other")) {
+          handleChangeWantPack(true);
         }
       } catch (err) {
-        setEntryError(String(err));
+        setEntryError(parseCommandError(err).message);
       } finally {
         setProbing(false);
         setProbeProgressText(null);
       }
     },
-    [openInBrowser],
+    [files, activeTab, openInBrowser, handleChangeWantPack],
   );
 
-  function handleTriageOptimize() {
-    if (localStorage.getItem(LOSSY_WARNING_STORAGE_KEY) === "1") {
-      setScreen("media");
-    } else {
-      setLossyModalOpen(true);
-    }
-  }
+  const handleToggleMediaIncluded = useCallback((path: string, included: boolean) => {
+    setFiles((prev) =>
+      prev.map((item) => (item.path === path ? { ...item, included } : item)),
+    );
+  }, []);
 
-  function handleTriagePackOnly() {
-    setOptimizedResults(
-      files.map((f) => ({
-        originalPath: f.path,
-        relativePath: f.relativePath,
-        outputPath: f.path,
-        originalBytes: f.probe.size_bytes,
-        outputBytes: f.probe.size_bytes,
+  const handleRemovePaths = useCallback((pathsToRemove: string[]) => {
+    const removeSet = new Set(pathsToRemove);
+    setFiles((prev) => prev.filter((item) => !removeSet.has(item.path)));
+  }, []);
+
+  const handleClearAll = useCallback(() => {
+    setFiles([]);
+    setEstimate(null);
+    setEntryError(null);
+  }, []);
+
+  const resetForNewBatch = useCallback(() => {
+    cleanupMediaTemps().catch(() => {});
+    setFiles([]);
+    setEstimate(null);
+    setExecStage("idle");
+    setExecResults([]);
+    setFinalizeResult(null);
+    setExecError(null);
+    setCurrentMediaPath(null);
+    setCurrentMediaPercent(0);
+    setMediaCompletedCount(0);
+    setMediaTotalCount(0);
+    setArchivePercent(0);
+    setTrashUnavailablePrompt(false);
+    setActiveTab("entry");
+  }, []);
+
+  // Derived summaries
+  const checkedMediaItems = useMemo(
+    () => files.filter((f) => f.probe.category !== "Other" && f.included),
+    [files],
+  );
+  const documentItems = useMemo(
+    () => files.filter((f) => f.probe.category === "Other"),
+    [files],
+  );
+  const resolvedDefaultDir = useMemo(() => {
+    if (defaultOutputDir.trim()) return defaultOutputDir.trim();
+    if (files.length > 0) {
+      const parent = getParentDir(files[0].path);
+      return parent ? joinPath(parent, "OmegaCompress_Saida") : "OmegaCompress_Saida";
+    }
+    return "";
+  }, [defaultOutputDir, files]);
+
+  const effectiveTargetDir = customTargetDir.trim() || resolvedDefaultDir;
+
+  const buildDestinationMode = useCallback(
+    (allowPermanentDelete: boolean): DestinationMode => {
+      if (destinationKind === "rename_omega" && !wantPack) {
+        return { mode: "rename_omega" };
+      }
+      if (destinationKind === "replace_originals") {
+        return {
+          mode: "replace_originals",
+          allow_permanent_delete: allowPermanentDelete,
+        };
+      }
+      return {
+        mode: "another_folder",
+        target_dir: effectiveTargetDir || "OmegaCompress_Saida",
+      };
+    },
+    [destinationKind, wantPack, effectiveTargetDir],
+  );
+
+  const runFinalizeStep = useCallback(
+    async (mergedResults: OptimizedItemResult[], allowPermanentDelete: boolean) => {
+      setExecStage("finalizing");
+      setArchivePercent(0);
+      setExecError(null);
+      const mode = buildDestinationMode(allowPermanentDelete);
+
+      const unlistenArchive = await onArchiveProgress((payload) => {
+        setArchivePercent(payload.percent);
+      });
+
+      try {
+        const res = await finalizeBatchOutput(
+          mergedResults,
+          wantPack ? packConfig : null,
+          mode,
+        );
+        setFinalizeResult(res);
+        setTrashUnavailablePrompt(false);
+        setExecStage("done");
+        cleanupMediaTemps().catch(() => {});
+      } catch (err) {
+        const parsed = parseCommandError(err);
+        if (
+          mode.mode === "replace_originals" &&
+          !allowPermanentDelete &&
+          (parsed.code === "TrashUnavailable" ||
+            parsed.message.toLowerCase().includes("trash") ||
+            parsed.message.toLowerCase().includes("lixeira"))
+        ) {
+          setTrashUnavailablePrompt(true);
+          setExecStage("error");
+          setExecError(
+            "A Lixeira do sistema está indisponível para estes arquivos. Confirme se deseja excluir os originais permanentemente.",
+          );
+        } else {
+          setExecStage("error");
+          setExecError(parsed.message);
+        }
+      } finally {
+        unlistenArchive();
+      }
+    },
+    [buildDestinationMode, wantPack, packConfig],
+  );
+
+  const executeUnifiedPipeline = useCallback(async () => {
+    if (files.length === 0) return;
+    setActiveTab("status");
+    setExecResults([]);
+    setFinalizeResult(null);
+    setExecError(null);
+    setTrashUnavailablePrompt(false);
+    setCurrentMediaPath(null);
+    setCurrentMediaPercent(0);
+    setMediaCompletedCount(0);
+    setMediaTotalCount(checkedMediaItems.length);
+    setArchivePercent(0);
+
+    let mediaOutcomeResults: OptimizedItemResult[] = [];
+    let wasCancelled = false;
+
+    if (checkedMediaItems.length > 0) {
+      setExecStage("media");
+      const seenCompleted = new Set<string>();
+      let lastPath: string | null = null;
+
+      const unlistenMedia = await onMediaProgress((payload) => {
+        if (lastPath && lastPath !== payload.path && !seenCompleted.has(lastPath)) {
+          seenCompleted.add(lastPath);
+          setMediaCompletedCount(seenCompleted.size);
+        }
+        lastPath = payload.path;
+        setCurrentMediaPath(payload.path);
+        setCurrentMediaPercent(payload.percent);
+      });
+
+      try {
+        const outcome = await optimizeMediaBatch(
+          checkedMediaItems,
+          mediaConfig,
+          gpuEncoders,
+        );
+        mediaOutcomeResults = outcome.results;
+        wasCancelled = outcome.cancelled;
+        setMediaCompletedCount(checkedMediaItems.length);
+      } catch (err) {
+        unlistenMedia();
+        setExecStage("error");
+        setExecError(parseCommandError(err).message);
+        return;
+      } finally {
+        unlistenMedia();
+      }
+    }
+
+    const mediaByPath = new Map(mediaOutcomeResults.map((r) => [r.originalPath, r]));
+    const mergedResults: OptimizedItemResult[] = files.map((file) => {
+      const found = mediaByPath.get(file.path);
+      if (found) return found;
+
+      if (file.probe.category === "Other") {
+        return {
+          originalPath: file.path,
+          relativePath: file.relativePath,
+          outputPath: file.path,
+          category: "Other",
+          originalBytes: file.probe.size_bytes,
+          outputBytes: file.probe.size_bytes,
+          savedBytes: 0,
+          savedPercent: 0,
+          status: "document_included",
+          badge: wantPack ? "Incluído no pacote" : "Copiado sem alteração",
+        };
+      }
+
+      return {
+        originalPath: file.path,
+        relativePath: file.relativePath,
+        outputPath: file.path,
+        category: file.probe.category,
+        originalBytes: file.probe.size_bytes,
+        outputBytes: file.probe.size_bytes,
         savedBytes: 0,
         savedPercent: 0,
         status: "passthrough",
-        badge: "Original mantido (sem otimização de mídia)",
-      })),
-    );
-    setWantPack(true);
-    setCameFromExecution(false);
-    setScreen("archive_config");
-  }
-
-  async function startMediaOptimization() {
-    setScreen("executing");
-    setOptimizing(true);
-    setMediaProgress(null);
-    setCompletedMediaCount(0);
-    setOptimizedResults([]);
-    setExecError(null);
-
-    let lastPath: string | null = null;
-    const unlisten = await onMediaProgress((payload) => {
-      if (lastPath && lastPath !== payload.path) {
-        setCompletedMediaCount((c) => c + 1);
-      }
-      lastPath = payload.path;
-      setMediaProgress(payload);
+        badge: "Original mantido",
+      };
     });
 
-    try {
-      const { results, cancelled } = await optimizeMediaBatch(files, mediaConfig);
-      setOptimizedResults(results);
-      setCompletedMediaCount(files.length);
-      if (cancelled) {
-        setExecError("Otimização cancelada pelo usuário. Arquivos temporários removidos.");
-      }
-    } catch (err) {
-      setExecError(parseCommandError(err).message);
-    } finally {
-      unlisten();
-      setOptimizing(false);
+    setExecResults(mergedResults);
+    lastMergedResultsRef.current = mergedResults;
+
+    if (wasCancelled) {
+      setExecStage("cancelled");
+      cleanupMediaTemps().catch(() => {});
+      return;
     }
-  }
 
-  async function executeFinalize(mode: DestinationMode) {
-    setFinalizing(true);
-    setArchiveProgress(null);
-    setDestError(null);
+    await runFinalizeStep(mergedResults, false);
+  }, [files, checkedMediaItems, mediaConfig, gpuEncoders, wantPack, runFinalizeStep]);
 
-    const unlisten = await onArchiveProgress((payload) => {
-      setArchiveProgress(payload);
-    });
+  const handleRequestStart = useCallback(() => {
+    if (files.length === 0 || probing) return;
 
-    try {
-      const res = await finalizeBatchOutput(
-        optimizedResults,
-        wantPack ? archiveConfig : null,
-        mode,
-      );
-      setFinalizeResult(res);
-      setTrashUnavailablePrompt(false);
-      setScreen("done");
-    } catch (err) {
-      const parsed = parseCommandError(err);
-      if (
-        mode.mode === "replace_originals" &&
-        !mode.allow_permanent_delete &&
-        (parsed.code === "TrashUnavailable" ||
-          parsed.message.toLowerCase().includes("trash") ||
-          parsed.message.toLowerCase().includes("lixeira"))
-      ) {
-        setTrashUnavailablePrompt(true);
-      } else {
-        setDestError(parsed.message);
+    if (wantPack && packConfig.encrypt) {
+      const effectiveFmt = resolveEffectivePackFormat(packConfig);
+      if (effectiveFmt !== "zst") {
+        if (!packConfig.password) {
+          setActiveTab("output");
+          setEntryError("Digite uma senha para proteger o pacote antes de iniciar.");
+          return;
+        }
+        if (packConfig.password !== packConfig.passwordConfirm) {
+          setActiveTab("output");
+          setEntryError("As senhas do pacote não coincidem.");
+          return;
+        }
       }
-    } finally {
-      unlisten();
-      setFinalizing(false);
     }
-  }
+
+    if (checkedMediaItems.length > 0 && !hideLossyWarning) {
+      setLossyModalOpen(true);
+      return;
+    }
+
+    if (destinationKind === "replace_originals") {
+      setConfirmReplaceModalOpen(true);
+      return;
+    }
+
+    executeUnifiedPipeline();
+  }, [
+    files.length,
+    probing,
+    wantPack,
+    packConfig,
+    checkedMediaItems.length,
+    hideLossyWarning,
+    destinationKind,
+    executeUnifiedPipeline,
+  ]);
+
+  const handleOpenFolder = useCallback(async (dirPath: string) => {
+    try {
+      await openPath(dirPath);
+    } catch {
+      // Ignore if OS blocks opener
+    }
+  }, []);
+
+  const isRunning = execStage === "media" || execStage === "finalizing";
+  const showBottomBar =
+    activeTab === "entry" || activeTab === "media" || activeTab === "output";
+
+  const hasPasswordError =
+    wantPack &&
+    packConfig.encrypt &&
+    resolveEffectivePackFormat(packConfig) !== "zst" &&
+    (!packConfig.password || packConfig.password !== packConfig.passwordConfirm);
+
+  const estMin = estimate?.total_min_bytes ?? 0;
+  const estMax = estimate?.total_max_bytes ?? 0;
+  const estOrig = estimate?.total_original_bytes ?? 0;
+  const estMid = (estMin + estMax) / 2;
+  const estSavedPct = estOrig > 0 ? Math.max(0, ((estOrig - estMid) / estOrig) * 100) : 0;
+
+  const tabs: { id: AppTab; label: string; Icon: typeof FolderInput }[] = [
+    { id: "entry", label: `📥 Entrada (${files.length})`, Icon: FolderInput },
+    { id: "media", label: "🎛️ Mídia", Icon: Film },
+    { id: "output", label: "💾 Saída e Compactação", Icon: Save },
+    { id: "status", label: "📊 Status / Resultado", Icon: BarChart3 },
+    { id: "browser", label: "🗂️ Abrir Pacote", Icon: PackageOpen },
+    { id: "settings", label: "⚙️ Configurações", Icon: Settings },
+    { id: "about", label: "ℹ️ Sobre", Icon: Info },
+  ];
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
-      {/* Top Bar */}
-      <header className="border-b border-slate-200 dark:border-zinc-800/80 bg-white/80 dark:bg-zinc-950/80 backdrop-blur-xs sticky top-0 z-30">
-        <div className="max-w-6xl mx-auto px-5 h-14 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="p-1.5 rounded-xl bg-emerald-600 text-white">
-              <Shield className="w-4 h-4" />
+      {/* Top Bar + Always-Visible Navigation Tabs */}
+      <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-zinc-800/90 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-xs">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-3 pb-2 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="p-1.5 rounded-xl bg-emerald-600 text-white shadow-xs">
+                <Shield className="w-4 h-4" />
+              </div>
+              <span className="font-bold tracking-tight text-base">OmegaCompress</span>
             </div>
-            <span className="font-semibold tracking-tight text-base">OmegaCompress</span>
+
+            {isRunning && activeTab !== "status" && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("status")}
+                className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 cursor-pointer animate-pulse"
+              >
+                Processando em andamento · Ver Status
+              </button>
+            )}
           </div>
 
-          {screen !== "entry" && (
-            <button
-              type="button"
-              onClick={resetAll}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Novo Lote
-            </button>
-          )}
+          <nav
+            aria-label="Navegação Principal"
+            className="flex items-center gap-1.5 overflow-x-auto pb-1"
+          >
+            {tabs.map((t) => {
+              const active = activeTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActiveTab(t.id)}
+                  className={`relative shrink-0 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer ${
+                    active
+                      ? "bg-emerald-600 text-white shadow-xs"
+                      : "text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-zinc-800/80"
+                  }`}
+                >
+                  {t.label}
+                  {t.id === "status" && isRunning && (
+                    <span className="ml-1.5 inline-block w-2 h-2 rounded-full bg-amber-300 animate-ping" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
         </div>
       </header>
 
-      {/* Main Stage */}
-      <main className="flex-1 flex items-center justify-center p-5 sm:p-8">
-        {screen === "entry" && (
-          <DropZone
+      {/* Main Content */}
+      <main
+        className={`flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 ${
+          showBottomBar ? "pb-28" : ""
+        }`}
+      >
+        {activeTab === "entry" && (
+          <EntryTab
+            files={files}
             loading={probing}
             progressText={probeProgressText}
             error={entryError}
-            onPathsSelected={handlePathsSelected}
+            onPathsAdded={handlePathsAdded}
+            onToggleMediaIncluded={handleToggleMediaIncluded}
+            onRemovePaths={handleRemovePaths}
+            onClearAll={handleClearAll}
           />
         )}
 
-        {screen === "triage" && (
-          <TriageScreen
-            files={files}
-            onOptimizeMedia={handleTriageOptimize}
-            onPackOnly={handleTriagePackOnly}
-            onReset={resetAll}
-          />
-        )}
-
-        {screen === "media" && (
-          <MediaPanel
+        {activeTab === "media" && (
+          <MediaTab
             files={files}
             gpuEncoders={gpuEncoders}
             config={mediaConfig}
             onChange={setMediaConfig}
+            onToggleFileIncluded={handleToggleMediaIncluded}
             estimate={estimate}
             estimating={estimating}
-            onBack={() => setScreen("triage")}
-            onStart={startMediaOptimization}
           />
         )}
 
-        {screen === "executing" && (
-          <ExecutionView
-            totalFiles={files.length}
-            running={optimizing}
-            progress={mediaProgress}
-            completedCount={completedMediaCount}
-            results={optimizedResults}
-            error={execError}
+        {activeTab === "output" && (
+          <OutputTab
+            wantPack={wantPack}
+            onChangeWantPack={handleChangeWantPack}
+            packConfig={packConfig}
+            onChangePackConfig={setPackConfig}
+            destinationKind={destinationKind}
+            onChangeDestinationKind={setDestinationKind}
+            customTargetDir={customTargetDir}
+            resolvedDefaultDir={resolvedDefaultDir}
+            onChangeCustomTargetDir={setCustomTargetDir}
+            itemCount={files.length}
+            documentCount={documentItems.length}
+          />
+        )}
+
+        {activeTab === "status" && (
+          <StatusTab
+            stage={execStage}
+            results={execResults}
+            finalizeResult={finalizeResult}
+            wantPack={wantPack}
+            currentMediaPath={currentMediaPath}
+            currentMediaPercent={currentMediaPercent}
+            mediaCompletedCount={mediaCompletedCount}
+            mediaTotalCount={mediaTotalCount}
+            archivePercent={archivePercent}
+            errorMessage={execError}
             onCancel={() => cancelMediaBatch().catch(() => {})}
-            onChoosePack={() => {
-              setWantPack(true);
-              setCameFromExecution(true);
-              setScreen("archive_config");
-            }}
-            onChooseLoose={() => {
-              setWantPack(false);
-              setCameFromExecution(true);
-              setScreen("destination");
-            }}
-            onReset={resetAll}
-          />
-        )}
-
-        {screen === "archive_config" && (
-          <ArchivePanel
-            itemCount={optimizedResults.length}
-            config={archiveConfig}
-            onChange={setArchiveConfig}
-            onBack={() => {
-              if (cameFromExecution) {
-                setScreen("executing");
-              } else {
-                const hasMedia = files.some((f) => f.probe.category !== "Other");
-                setScreen(hasMedia ? "triage" : "entry");
-              }
-            }}
-            onContinue={() => setScreen("destination")}
-          />
-        )}
-
-        {screen === "destination" && (
-          <DestinationPanel
-            packing={wantPack}
-            running={finalizing}
-            progress={archiveProgress}
-            error={destError}
-            trashUnavailablePrompt={trashUnavailablePrompt}
-            onDismissTrashPrompt={() => setTrashUnavailablePrompt(false)}
-            onConfirmPermanentDelete={() =>
-              executeFinalize({ mode: "replace_originals", allow_permanent_delete: true })
+            onOpenArchive={(archivePath) =>
+              openInBrowser(
+                archivePath,
+                wantPack && packConfig.encrypt ? packConfig.password : null,
+              )
             }
-            onBack={() => setScreen(wantPack ? "archive_config" : "executing")}
-            onFinalize={executeFinalize}
+            onOpenFolder={handleOpenFolder}
+            onGoToEntry={() => setActiveTab("entry")}
+            onResetForNewBatch={resetForNewBatch}
           />
         )}
 
-        {screen === "done" && finalizeResult && (
-          <div className="w-full max-w-xl mx-auto rounded-2xl border border-emerald-500/30 bg-white dark:bg-zinc-900 p-6 shadow-sm space-y-5">
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                <CheckCircle2 className="w-6 h-6" />
-              </div>
-              <div>
-                <h2 className="text-lg font-semibold text-slate-900 dark:text-zinc-100">
-                  Operação Concluída
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-zinc-400">
-                  {finalizeResult.archive_path
-                    ? `Pacote gerado: ${getBasename(finalizeResult.archive_path)}`
-                    : `${finalizeResult.items.length} arquivo(s) gravado(s) no destino.`}
-                </p>
-              </div>
-            </div>
-
-            <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-100 dark:border-zinc-800 p-3 space-y-1 text-xs font-mono text-slate-600 dark:text-zinc-300">
-              {finalizeResult.archive_path ? (
-                <div>{finalizeResult.archive_path}</div>
-              ) : (
-                finalizeResult.items.map((item) => (
-                  <div key={item.original_path}>{item.final_path}</div>
-                ))
-              )}
-            </div>
-
-            <div className="flex justify-end gap-2">
-              {finalizeResult.archive_path && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    openInBrowser(
-                      finalizeResult.archive_path!,
-                      archiveConfig.encrypt ? archiveConfig.password : null,
-                    )
-                  }
-                  className="px-4 py-2 rounded-xl text-sm font-medium border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
-                >
-                  Abrir no Navegador de Pacotes
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={resetAll}
-                className="px-5 py-2 rounded-xl text-sm font-semibold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
-              >
-                Concluir / Novo Lote
-              </button>
-            </div>
-          </div>
-        )}
-
-        {screen === "browser" && (
+        {activeTab === "browser" && (
           <ArchiveBrowser
             listing={browserListing}
             loading={browserLoading}
@@ -616,10 +833,14 @@ export function App() {
             passwordError={browserPasswordError}
             statusMessage={browserStatus}
             error={browserError}
+            onPickArchive={handlePickArchiveInBrowser}
             onSubmitPassword={(pw) => {
               if (browserArchivePath) openInBrowser(browserArchivePath, pw);
             }}
-            onCancelPassword={resetAll}
+            onCancelPassword={() => {
+              setBrowserPasswordRequired(false);
+              setBrowserPasswordError(null);
+            }}
             onExtractAllHere={async () => {
               if (!browserArchivePath) return;
               setBrowserLoading(true);
@@ -692,22 +913,198 @@ export function App() {
                 setBrowserLoading(false);
               }
             }}
-            onClose={resetAll}
+            onClose={() => {
+              cleanupPreviewTemp().catch(() => {});
+              setBrowserArchivePath(null);
+              setBrowserListing(null);
+              setBrowserPassword(null);
+              setBrowserPasswordRequired(false);
+              setBrowserPasswordError(null);
+              setBrowserStatus(null);
+              setBrowserError(null);
+            }}
+          />
+        )}
+
+        {activeTab === "settings" && (
+          <SettingsTab
+            theme={theme}
+            onChangeTheme={setTheme}
+            defaultOutputDir={defaultOutputDir}
+            onChangeDefaultOutputDir={setDefaultOutputDir}
+            hideLossyWarning={hideLossyWarning}
+            onChangeHideLossyWarning={setHideLossyWarning}
+          />
+        )}
+
+        {activeTab === "about" && (
+          <AboutTab
+            gpuEncoders={gpuEncoders}
+            gpuLoading={gpuLoading}
+            onRefreshGpu={refreshGpu}
           />
         )}
       </main>
 
+      {/* Persistent Bottom Action Bar */}
+      {showBottomBar && (
+        <footer className="fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md shadow-lg">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate">
+                {files.length === 0
+                  ? "Nenhum arquivo na fila"
+                  : `${files.length} arquivo(s) · ${checkedMediaItems.length} mídia(s) · ${documentItems.length} documento(s)`}
+              </div>
+              <div className="text-xs text-slate-500 dark:text-zinc-400 truncate">
+                {wantPack
+                  ? `Empacotar (${resolveEffectivePackFormat(packConfig).toUpperCase()})`
+                  : "Manter arquivos separados"}{" "}
+                ·{" "}
+                {destinationKind === "another_folder"
+                  ? "Pasta escolhida"
+                  : destinationKind === "rename_omega"
+                    ? "Renomear com _omega"
+                    : "Substituir originais"}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-5 ml-auto">
+              {files.length > 0 && (
+                <div className="text-right">
+                  <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
+                    {estimating ? "Calculando estimativa..." : "Estimativa Final"}
+                  </div>
+                  <div className="text-xl sm:text-2xl font-extrabold text-emerald-600 dark:text-emerald-400 leading-tight">
+                    {estimate ? (
+                      estMin === estMax ? (
+                        <>
+                          ~{formatBytes(estMin)}{" "}
+                          <span className="text-sm font-bold">(-{estSavedPct.toFixed(0)}%)</span>
+                        </>
+                      ) : (
+                        <>
+                          {formatBytes(estMin)} – {formatBytes(estMax)}{" "}
+                          <span className="text-sm font-bold">(-{estSavedPct.toFixed(0)}%)</span>
+                        </>
+                      )
+                    ) : (
+                      formatBytes(files.reduce((a, f) => a + f.probe.size_bytes, 0))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={files.length === 0 || probing || isRunning || hasPasswordError}
+                onClick={handleRequestStart}
+                className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm sm:text-base font-bold shadow-md transition cursor-pointer shrink-0"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                Iniciar Processamento
+              </button>
+            </div>
+          </div>
+        </footer>
+      )}
+
+      {/* Lossy Media Optimization Warning Modal */}
       <LossyWarningModal
         open={lossyModalOpen}
         onCancel={() => setLossyModalOpen(false)}
         onConfirm={(dontShowAgain) => {
           if (dontShowAgain) {
-            localStorage.setItem(LOSSY_WARNING_STORAGE_KEY, "1");
+            setHideLossyWarning(true);
           }
           setLossyModalOpen(false);
-          setScreen("media");
+          if (destinationKind === "replace_originals") {
+            setConfirmReplaceModalOpen(true);
+          } else {
+            executeUnifiedPipeline();
+          }
         }}
       />
+
+      {/* Replace Originals Confirmation Modal */}
+      {confirmReplaceModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-red-500/35 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-red-500/15 text-red-600 dark:text-red-400 shrink-0">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
+                  Substituir Arquivos Originais?
+                </h2>
+                <p className="text-sm text-slate-600 dark:text-zinc-300">
+                  Após o processamento ser concluído com sucesso, os arquivos originais selecionados serão enviados para a Lixeira do sistema.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmReplaceModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-sm font-medium border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmReplaceModalOpen(false);
+                  executeUnifiedPipeline();
+                }}
+                className="px-4 py-2 rounded-xl text-sm font-bold bg-red-600 hover:bg-red-500 text-white cursor-pointer"
+              >
+                Confirmar e Iniciar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Trash Unavailable Permanent Delete Modal */}
+      {trashUnavailablePrompt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-red-500/40 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-red-500/15 text-red-600 dark:text-red-400 shrink-0">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
+                  Lixeira Indisponível
+                </h2>
+                <p className="text-sm text-slate-600 dark:text-zinc-300">
+                  Não foi possível mover os originais para a Lixeira (por exemplo, drive de rede ou unidade removível). Deseja excluir os originais permanentemente?
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setTrashUnavailablePrompt(false)}
+                className="px-4 py-2 rounded-xl text-sm font-medium border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                Manter Originais
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTrashUnavailablePrompt(false);
+                  runFinalizeStep(lastMergedResultsRef.current, true);
+                }}
+                className="px-4 py-2 rounded-xl text-sm font-bold bg-red-600 hover:bg-red-500 text-white cursor-pointer"
+              >
+                Excluir Permanentemente
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

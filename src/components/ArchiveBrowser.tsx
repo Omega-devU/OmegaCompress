@@ -32,6 +32,7 @@ interface ArchiveBrowserProps {
   passwordError: string | null;
   statusMessage: string | null;
   error: string | null;
+  onPickArchive?: () => void;
   onSubmitPassword: (password: string) => void;
   onCancelPassword: () => void;
   onExtractAllHere: () => void;
@@ -130,6 +131,7 @@ export function ArchiveBrowser({
   passwordError,
   statusMessage,
   error,
+  onPickArchive,
   onSubmitPassword,
   onCancelPassword,
   onExtractAllHere,
@@ -203,14 +205,28 @@ export function ArchiveBrowser({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-          Fechar Pacote
-        </button>
+        <div className="flex items-center gap-2">
+          {onPickArchive && (
+            <button
+              type="button"
+              onClick={onPickArchive}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+            >
+              <FolderOpen className="w-4 h-4" />
+              {listing ? "Abrir Outro Pacote" : "Selecionar Pacote"}
+            </button>
+          )}
+          {(listing || passwordRequired) && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+              Fechar Pacote
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Quick Action Bar */}
@@ -375,11 +391,32 @@ export function ArchiveBrowser({
               <tr>
                 <td
                   colSpan={6}
-                  className="px-4 py-10 text-center text-slate-500 dark:text-zinc-400"
+                  className="px-4 py-12 text-center text-slate-500 dark:text-zinc-400"
                 >
-                  {passwordRequired
-                    ? "Arquivo protegido por cabeçalho criptografado."
-                    : "Nenhum item encontrado neste diretório."}
+                  {passwordRequired ? (
+                    "Arquivo protegido por cabeçalho criptografado."
+                  ) : !listing ? (
+                    <div className="space-y-3">
+                      <p className="text-sm font-medium text-slate-700 dark:text-zinc-300">
+                        Nenhum pacote aberto no momento.
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-zinc-400">
+                        Selecione um arquivo .7z, .zip, .zst, .tar.zst ou .tzst para explorar e extrair seu conteúdo.
+                      </p>
+                      {onPickArchive && (
+                        <button
+                          type="button"
+                          onClick={onPickArchive}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          <FolderOpen className="w-4 h-4" />
+                          Selecionar Pacote (.7z, .zip, .zst, .tar.zst, .tzst)
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    "Nenhum item encontrado neste diretório."
+                  )}
                 </td>
               </tr>
             )}

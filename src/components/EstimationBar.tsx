@@ -19,24 +19,24 @@ export function EstimationBar({ estimate, loading }: EstimationBarProps) {
   const maxSaved = formatPercentSaved(total_original_bytes, total_min_bytes);
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+    <div className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-sm space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-            <BarChart3 className="w-4 h-4" />
+        <div className="flex items-center gap-3">
+          <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+            <BarChart3 className="w-5 h-5" />
           </div>
           <div>
             <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
-              Estimativa Prévia de Tamanho {loading ? "(calculando...)" : ""}
+              Estimativa Prévia das Mídias {loading ? "(calculando...)" : ""}
             </div>
-            <div className="text-sm sm:text-base font-semibold text-slate-900 dark:text-zinc-100">
+            <div className="text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-100">
               {formatBytes(total_original_bytes)} →{" "}
               <span className="text-emerald-600 dark:text-emerald-400">
                 {isRange
                   ? `~${formatBytes(total_min_bytes)} a ${formatBytes(total_max_bytes)}`
                   : formatBytes(total_min_bytes)}
               </span>{" "}
-              <span className="text-xs font-medium text-emerald-600/90 dark:text-emerald-400/90">
+              <span className="text-base font-bold text-emerald-600/90 dark:text-emerald-400/90">
                 ({isRange ? `${minSaved} a ${maxSaved}` : minSaved})
               </span>
             </div>
@@ -56,20 +56,20 @@ export function EstimationBar({ estimate, loading }: EstimationBarProps) {
       </div>
 
       {expanded && (
-        <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 border-t border-slate-100 dark:border-zinc-800 pt-2">
+        <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 border-t border-slate-100 dark:border-zinc-800 pt-2">
           {items.map((item) => {
             const range = item.min_bytes !== item.max_bytes;
             return (
               <div
                 key={item.path}
-                className="py-1.5 flex items-center justify-between gap-3 text-xs"
+                className="py-2 flex items-center justify-between gap-3 text-sm"
               >
-                <span className="truncate text-slate-700 dark:text-zinc-300" title={item.path}>
+                <span className="truncate font-medium text-slate-700 dark:text-zinc-300" title={item.path}>
                   {getBasename(item.path)}
                 </span>
                 <span className="shrink-0 text-slate-500 dark:text-zinc-400">
                   {item.passthrough ? (
-                    "Passthrough (Original mantido)"
+                    "Original mantido"
                   ) : (
                     <>
                       {formatBytes(item.original_bytes)} →{" "}
@@ -78,7 +78,9 @@ export function EstimationBar({ estimate, loading }: EstimationBarProps) {
                           ? `~${formatBytes(item.min_bytes)}–${formatBytes(item.max_bytes)}`
                           : formatBytes(item.min_bytes)}
                       </strong>{" "}
-                      ({formatPercentSaved(item.original_bytes, item.max_bytes)})
+                      <span className="font-semibold">
+                        ({formatPercentSaved(item.original_bytes, item.max_bytes)})
+                      </span>
                     </>
                   )}
                 </span>

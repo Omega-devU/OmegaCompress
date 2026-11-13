@@ -36,9 +36,26 @@ export function getBasename(path: string): string {
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
+export function getParentDir(path: string): string {
+  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return idx >= 0 ? path.slice(0, idx) : ".";
+}
+
+export function joinPath(dir: string, child: string): string {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  return `${trimmed}${sep}${child}`;
+}
+
 export function isArchivePath(path: string): boolean {
-  const ext = getExtension(path);
-  return ext === "7z" || ext === "zip";
+  const lower = path.toLowerCase();
+  return (
+    lower.endsWith(".7z") ||
+    lower.endsWith(".zip") ||
+    lower.endsWith(".tar.zst") ||
+    lower.endsWith(".tzst") ||
+    lower.endsWith(".zst")
+  );
 }
 
 export function isPreviewableMedia(path: string): boolean {
