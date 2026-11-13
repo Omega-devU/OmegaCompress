@@ -1,2 +1,38 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  /* Verde-água oficial da logo OmegaCompress (#00C29E) */
+  --color-emerald-50: #effefa;
+  --color-emerald-100: #c8fff2;
+  --color-emerald-200: #91fee5;
+  --color-emerald-300: #53f5d4;
+  --color-emerald-400: #1ee0bd;
+  --color-emerald-500: #00c29e;
+  --color-emerald-600: #00b392;
+  --color-emerald-700: #008f75;
+  --color-emerald-800: #04705d;
+  --color-emerald-900: #085c4d;
+  --color-emerald-950: #00382f;
+
+  /* Cinza bem escuro confortável para o Modo Escuro (sem fundo preto #09090b) */
+  --color-zinc-50: #f9fafc;
+  --color-zinc-100: #f2f4f8;
+  --color-zinc-200: #dfe3ec;
+  --color-zinc-300: #c5cbd8;
+  --color-zinc-400: #9ea6b8;
+  --color-zinc-500: #788094;
+  --color-zinc-600: #585f70;
+  --color-zinc-700: #434856;
+  --color-zinc-800: #333742;
+  --color-zinc-900: #272a32;
+  --color-zinc-950: #1e2026;
+}
+
+:root {
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
