@@ -42,6 +42,7 @@ pub struct FinalizeItemResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinalizeResult {
     pub archive_path: Option<String>,
+    pub archive_size_bytes: Option<u64>,
     pub items: Vec<FinalizeItemResult>,
 }
 
@@ -107,10 +108,11 @@ pub fn unique_suffixed_path(dir: &Path, stem: &str, ext: Option<&str>) -> PathBu
 /// Computes a non-colliding extraction folder `<archive_dir>/<archive_stem>` (or ` (2)`, ` (3)`).
 pub fn unique_extract_dir(archive_path: &Path) -> PathBuf {
     let parent = archive_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = archive_path
-        .file_stem()
+    let file_name = archive_path
+        .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or("extracted");
+    let stem = strip_archive_ext(file_name);
     unique_suffixed_path(parent, stem, None)
 }
 
@@ -183,11 +185,13 @@ fn validated_optimized_path(item: &BatchItemInput) -> Result<Option<PathBuf>, Ar
 }
 
 fn strip_archive_ext(name: &str) -> &str {
-    name.strip_suffix(".7z")
-        .or_else(|| name.strip_suffix(".zip"))
-        .or_else(|| name.strip_suffix(".7Z"))
-        .or_else(|| name.strip_suffix(".ZIP"))
-        .unwrap_or(name)
+    let lower = name.to_ascii_lowercase();
+    for suffix in [".tar.zst", ".tzst", ".zst", ".7z", ".zip"] {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
 }
 
 fn finalize_loose_files(
@@ -329,6 +333,7 @@ fn finalize_loose_files(
 
     Ok(FinalizeResult {
         archive_path: None,
+        archive_size_bytes: None,
         items: results,
     })
 }
@@ -417,16 +422,54 @@ where
         "OmegaCompress_Pacote".to_string()
     };
 
-    let base_stem = pack_opts
-        .archive_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(strip_archive_ext)
-        .unwrap_or(&default_stem)
-        .to_string();
-
-    let ext = pack_opts.format.extension();
+    let (base_stem, ext): (String, &str) = match pack_opts.format {
+        crate::archive::pack::ArchiveFormat::Zstd => {
+            let single_file = pack_inputs.len() == 1 && pack_inputs[0].is_file();
+            if single_file {
+                let inner_ext = pack_inputs[0].extension().and_then(OsStr::to_str);
+                let user_named_with_zst = pack_opts
+                    .archive_name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| s.to_ascii_lowercase().ends_with(".zst"));
+                let stem_base = pack_opts
+                    .archive_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(strip_archive_ext)
+                    .unwrap_or(&default_stem);
+                let full_stem = match (user_named_with_zst, inner_ext) {
+                    (false, Some(e)) if !e.is_empty() && !stem_base.ends_with(&format!(".{e}")) => {
+                        format!("{stem_base}.{e}")
+                    }
+                    _ => stem_base.to_string(),
+                };
+                (full_stem, "zst")
+            } else {
+                let stem_base = pack_opts
+                    .archive_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(strip_archive_ext)
+                    .unwrap_or(&default_stem)
+                    .to_string();
+                (stem_base, "tar.zst")
+            }
+        }
+        _ => {
+            let stem_base = pack_opts
+                .archive_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(strip_archive_ext)
+                .unwrap_or(&default_stem)
+                .to_string();
+            (stem_base, pack_opts.format.extension())
+        }
+    };
     let default_parent = common_ancestor_dir(&orig_paths)
         .or_else(|| orig_paths.first().and_then(|p| p.parent().map(Path::to_path_buf)))
         .unwrap_or_else(|| PathBuf::from("."));
@@ -502,6 +545,7 @@ where
 
     Ok(FinalizeResult {
         archive_path: Some(final_archive_str),
+        archive_size_bytes: Some(archive_len),
         items: item_results,
     })
 }
@@ -684,6 +728,7 @@ mod tests {
 
         let arc = PathBuf::from(res.archive_path.unwrap());
         assert!(arc.is_file());
+        assert_eq!(res.archive_size_bytes, Some(std::fs::metadata(&arc).unwrap().len()));
         assert_eq!(arc.file_name().unwrap(), "meu_pacote.7z");
         assert!(!opt.exists());
         assert!(orig.is_file());
@@ -691,6 +736,69 @@ mod tests {
         let listing = inspect_archive_blocking(&arc, None).unwrap();
         assert!(listing.entries.iter().any(|e| e.name == "nota.txt"));
         assert!(listing.entries.iter().any(|e| e.name == "foto.avif"));
+    }
+
+    #[test]
+    fn pack_zstd_single_preserves_inner_ext_and_multi_uses_tar_zst() {
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("out");
+        let pdf = dir.path().join("relatorio.pdf");
+        let txt = dir.path().join("notas.txt");
+        std::fs::write(&pdf, "PDF content ".repeat(100)).unwrap();
+        std::fs::write(&txt, "TXT content ".repeat(100)).unwrap();
+
+        let single_res = finalize_batch_output_blocking(
+            &[BatchItemInput {
+                original_path: pdf.to_string_lossy().into_owned(),
+                optimized_path: None,
+                kept_original: true,
+            }],
+            Some(&PackOptions {
+                format: ArchiveFormat::Zstd,
+                level: Some(7),
+                password: None,
+                archive_name: None,
+            }),
+            &DestinationMode::AnotherFolder {
+                target_dir: out.to_string_lossy().into_owned(),
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let single_arc = PathBuf::from(single_res.archive_path.unwrap());
+        assert_eq!(single_arc.file_name().unwrap(), "relatorio.pdf.zst");
+        assert!(single_res.archive_size_bytes.unwrap() > 0);
+
+        let multi_res = finalize_batch_output_blocking(
+            &[
+                BatchItemInput {
+                    original_path: pdf.to_string_lossy().into_owned(),
+                    optimized_path: None,
+                    kept_original: true,
+                },
+                BatchItemInput {
+                    original_path: txt.to_string_lossy().into_owned(),
+                    optimized_path: None,
+                    kept_original: true,
+                },
+            ],
+            Some(&PackOptions {
+                format: ArchiveFormat::Zstd,
+                level: Some(7),
+                password: None,
+                archive_name: Some("docs_lote".into()),
+            }),
+            &DestinationMode::AnotherFolder {
+                target_dir: out.to_string_lossy().into_owned(),
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let multi_arc = PathBuf::from(multi_res.archive_path.unwrap());
+        assert_eq!(multi_arc.file_name().unwrap(), "docs_lote.tar.zst");
+        assert!(multi_res.archive_size_bytes.unwrap() > 0);
     }
 
     #[test]

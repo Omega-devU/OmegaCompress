@@ -221,6 +221,100 @@ fn is_password_failure(combined_output: &str) -> bool {
         || lower.contains("break signaled")
 }
 
+fn is_tar_zst(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    lower.ends_with(".tar.zst") || lower.ends_with(".tzst")
+}
+
+fn is_plain_zst(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    lower.ends_with(".zst") && !is_tar_zst(path)
+}
+
+fn strip_zst_suffix(filename: &str) -> String {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".zst") && filename.len() > 4 {
+        filename[..filename.len() - 4].to_string()
+    } else {
+        filename.to_string()
+    }
+}
+
+fn parse_zst_uncompressed_size(stdout: &str) -> u64 {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("Size = ") {
+            if let Ok(n) = val.trim().parse::<u64>() {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+fn decompress_zst_to_temp_tar(
+    bin: &Path,
+    archive_path: &Path,
+) -> Result<(TempDir, PathBuf), ArchiveError> {
+    let tmp_dir = TempDir::new()?;
+    let mut cmd = Command::new(bin);
+    configure_no_window(&mut cmd);
+    cmd.args(["x", "-y", "-sccUTF-8"])
+        .arg(format!("-o{}", tmp_dir.path().to_string_lossy()))
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .map_err(|e| ArchiveError::Execution(format!("failed to spawn 7z: {e}")))?;
+
+    if !output.status.success() {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Err(ArchiveError::SevenZipFailed {
+            code: output.status.code(),
+            message: combined.trim().to_string(),
+        });
+    }
+
+    let mut extracted_files = Vec::new();
+    for entry in std::fs::read_dir(tmp_dir.path())? {
+        let p = entry?.path();
+        if p.is_file() {
+            extracted_files.push(p);
+        }
+    }
+
+    let tar_path = extracted_files
+        .iter()
+        .find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
+        })
+        .cloned()
+        .or_else(|| extracted_files.into_iter().next())
+        .ok_or_else(|| ArchiveError::SevenZipFailed {
+            code: None,
+            message: "Decompressing .tar.zst produced no inner archive file".to_string(),
+        })?;
+
+    Ok((tmp_dir, tar_path))
+}
+
 /// Runs `7z l -slt -sccUTF-8 -y <archive>` safely (never hangs when password is missing).
 pub fn inspect_archive_blocking(
     archive_path: &Path,
@@ -234,6 +328,15 @@ pub fn inspect_archive_blocking(
     }
 
     let bin = resolve_7z_binary()?;
+
+    if is_tar_zst(archive_path) {
+        let (_tmp_dir, inner_tar) = decompress_zst_to_temp_tar(&bin, archive_path)?;
+        let mut listing = inspect_archive_blocking(&inner_tar, None)?;
+        listing.archive_path = archive_path.to_string_lossy().into_owned();
+        listing.format = Some("tar.zst".to_string());
+        return Ok(listing);
+    }
+
     let pw = password.filter(|s| !s.is_empty());
 
     // Verified in docs/sidecars.md §3c.5: omit `-p` when listing/extracting.
@@ -289,7 +392,31 @@ pub fn inspect_archive_blocking(
         });
     }
 
-    Ok(parse_7z_slt(&archive_path.to_string_lossy(), &stdout_str))
+    let mut listing = parse_7z_slt(&archive_path.to_string_lossy(), &stdout_str);
+    if is_plain_zst(archive_path) && listing.entries.is_empty() {
+        let archive_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("arquivo.zst");
+        let inner_name = strip_zst_suffix(archive_name);
+        let disk_size = std::fs::metadata(archive_path)?.len();
+        let uncompressed_size = parse_zst_uncompressed_size(&stdout_str);
+
+        listing.entries.push(ArchiveEntry {
+            path: inner_name.clone(),
+            name: inner_name,
+            is_dir: false,
+            size: uncompressed_size,
+            packed_size: Some(disk_size),
+            modified: None,
+            encrypted: false,
+            method: Some("ZSTD".to_string()),
+        });
+        listing.is_solid = false;
+        listing.format = Some("zstd".to_string());
+    }
+
+    Ok(listing)
 }
 
 fn validate_safe_entry_path(entry: &str) -> Result<(), ArchiveError> {
@@ -318,6 +445,16 @@ pub fn extract_archive_blocking<F>(
 where
     F: FnMut(u8) + Send,
 {
+    extract_archive_inner(archive_path, dest_dir, selected_entries, password, &mut on_progress)
+}
+
+fn extract_archive_inner(
+    archive_path: &Path,
+    dest_dir: &Path,
+    selected_entries: Option<&[String]>,
+    password: Option<&str>,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(), ArchiveError> {
     if !archive_path.is_file() {
         return Err(ArchiveError::InvalidInput(format!(
             "Archive does not exist: {}",
@@ -339,6 +476,19 @@ where
     std::fs::create_dir_all(dest_dir)?;
 
     let bin = resolve_7z_binary()?;
+
+    if is_tar_zst(archive_path) {
+        on_progress(15);
+        let (_tmp_dir, inner_tar) = decompress_zst_to_temp_tar(&bin, archive_path)?;
+        return extract_archive_inner(
+            &inner_tar,
+            dest_dir,
+            selected_entries,
+            None,
+            &mut |pct| on_progress(25 + ((u16::from(pct) * 3) / 4) as u8),
+        );
+    }
+
     let pw = password.filter(|s| !s.is_empty());
 
     let mut listfile_guard: Option<TempPath> = None;
@@ -349,7 +499,7 @@ where
         .arg(format!("-o{}", dest_dir.to_string_lossy()))
         .arg(archive_path);
 
-    if let Some(entries) = selected_entries {
+    if let Some(entries) = selected_entries.filter(|_| !is_plain_zst(archive_path)) {
         let mut tmp = NamedTempFile::new()?;
         let body = entries.join("\n");
         tmp.write_all(body.as_bytes())?;
@@ -500,11 +650,17 @@ pub async fn preview_archive_entry(
         let temp_dir = tempfile::Builder::new()
             .prefix("omegacom-preview-")
             .tempdir()?;
+        let archive_p = Path::new(&archive_path);
         let entries = [entry_path.clone()];
+        let filter = if is_plain_zst(archive_p) {
+            None
+        } else {
+            Some(entries.as_slice())
+        };
         extract_archive_blocking(
-            Path::new(&archive_path),
+            archive_p,
             temp_dir.path(),
-            Some(&entries),
+            filter,
             password.as_deref(),
             |_| {},
         )?;
@@ -512,6 +668,13 @@ pub async fn preview_archive_entry(
         let mut candidate = temp_dir.path().to_path_buf();
         for part in entry_path.split(['/', '\\']).filter(|s| !s.is_empty()) {
             candidate.push(part);
+        }
+        if !candidate.is_file() && is_plain_zst(archive_p) {
+            if let Ok(mut rd) = std::fs::read_dir(temp_dir.path()) {
+                if let Some(Ok(first)) = rd.find(|e| e.as_ref().is_ok_and(|x| x.path().is_file())) {
+                    candidate = first.path();
+                }
+            }
         }
         if !candidate.is_file() {
             return Err(ArchiveError::InvalidInput(format!(
