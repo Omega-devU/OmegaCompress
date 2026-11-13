@@ -21,6 +21,10 @@ pub enum VideoCodec {
     Av1Nvenc,
     Av1Qsv,
     Av1Amf,
+    HevcCpu,
+    HevcNvenc,
+    HevcQsv,
+    HevcAmf,
     Vp9,
 }
 
@@ -156,6 +160,18 @@ fn effective_crf_for_estimate(codec: VideoCodec, rate_control: VideoRateControl)
         (VideoCodec::Av1Cpu, VideoRateControl::Basic(QualityTier::Low)) => 34.0,
         (VideoCodec::Av1Cpu, VideoRateControl::Basic(QualityTier::Medium)) => 40.0,
         (VideoCodec::Av1Cpu, VideoRateControl::Basic(QualityTier::High)) => 46.0,
+        (
+            VideoCodec::HevcCpu | VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf,
+            VideoRateControl::Basic(QualityTier::Low),
+        ) => 24.0,
+        (
+            VideoCodec::HevcCpu | VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf,
+            VideoRateControl::Basic(QualityTier::Medium),
+        ) => 28.0,
+        (
+            VideoCodec::HevcCpu | VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf,
+            VideoRateControl::Basic(QualityTier::High),
+        ) => 32.0,
         (VideoCodec::Vp9, VideoRateControl::Basic(QualityTier::Low)) => 32.0,
         (VideoCodec::Vp9, VideoRateControl::Basic(QualityTier::Medium)) => 36.0,
         (VideoCodec::Vp9, VideoRateControl::Basic(QualityTier::High)) => 40.0,
@@ -163,6 +179,10 @@ fn effective_crf_for_estimate(codec: VideoCodec, rate_control: VideoRateControl)
         (_, VideoRateControl::Basic(QualityTier::Medium)) => 34.0,
         (_, VideoRateControl::Basic(QualityTier::High)) => 38.0,
         (VideoCodec::Av1Cpu, VideoRateControl::ConstantQuality(q)) => q.clamp(28, 48) as f64,
+        (
+            VideoCodec::HevcCpu | VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf,
+            VideoRateControl::ConstantQuality(q),
+        ) => q.clamp(20, 36) as f64,
         (VideoCodec::Vp9, VideoRateControl::ConstantQuality(q)) => q.clamp(30, 42) as f64,
         (_, VideoRateControl::ConstantQuality(q)) => q.clamp(28, 40) as f64,
         (_, VideoRateControl::VbrKbps(_)) => 40.0,
@@ -244,6 +264,16 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
                 }
                 VideoCodec::Av1Nvenc | VideoCodec::Av1Qsv | VideoCodec::Av1Amf => {
                     let center = 0.42 * 0.91_f64.powf(crf - 34.0);
+                    (center * 0.80, center * 1.25)
+                }
+                VideoCodec::HevcCpu => {
+                    // ~10% larger than AV1 CPU at equivalent tier
+                    let center = 0.352 * 0.91_f64.powf(crf - 28.0);
+                    (center * 0.78, center * 1.25)
+                }
+                VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf => {
+                    // ~10% larger than AV1 GPU at equivalent tier
+                    let center = 0.462 * 0.91_f64.powf(crf - 28.0);
                     (center * 0.80, center * 1.25)
                 }
             };
@@ -474,5 +504,30 @@ mod tests {
         assert!(batch.total_min_bytes > 0);
         assert!(batch.total_min_bytes <= batch.total_max_bytes);
         assert!(batch.total_max_bytes <= batch.total_original_bytes);
+    }
+
+    #[test]
+    fn hevc_estimates_roughly_ten_percent_larger_than_av1() {
+        let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json")).unwrap();
+        let probe = ProbeResult {
+            category: classify(&info),
+            info,
+        };
+        let av1_cpu = estimate_item(&probe, &default_opts());
+        let mut hevc_opts = default_opts();
+        hevc_opts.video.codec = VideoCodec::HevcCpu;
+        let hevc_cpu = estimate_item(&probe, &hevc_opts);
+        assert!(hevc_cpu.min_bytes > av1_cpu.min_bytes);
+        assert!(hevc_cpu.max_bytes > av1_cpu.max_bytes);
+        assert!(hevc_cpu.max_bytes <= probe.info.size_bytes);
+
+        let mut av1_qsv_opts = default_opts();
+        av1_qsv_opts.video.codec = VideoCodec::Av1Qsv;
+        let av1_qsv = estimate_item(&probe, &av1_qsv_opts);
+        let mut hevc_qsv_opts = default_opts();
+        hevc_qsv_opts.video.codec = VideoCodec::HevcQsv;
+        let hevc_qsv = estimate_item(&probe, &hevc_qsv_opts);
+        assert!(hevc_qsv.min_bytes > av1_qsv.min_bytes);
+        assert!(hevc_qsv.max_bytes > av1_qsv.max_bytes);
     }
 }

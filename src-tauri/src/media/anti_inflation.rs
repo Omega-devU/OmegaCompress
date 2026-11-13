@@ -24,7 +24,7 @@ use crate::media::estimate::{
 use crate::media::probe::{parse_ffprobe_json, Category, MediaInfo, ProbeResult};
 use crate::media::MediaError;
 
-const BADGE_ALREADY_OPTIMAL: &str = "Já estava no limite ótimo de compressão (Original mantido)";
+const BADGE_ALREADY_OPTIMAL: &str = "Já está no tamanho ideal (original mantido)";
 const BADGE_FAILED: &str = "Não foi possível otimizar (Original mantido)";
 const BADGE_PASSTHROUGH_IMAGE: &str = "Formato já otimizado ou não suportado (Original mantido)";
 const WARNING_COVER_LOST: &str = "Capa não pôde ser mantida";
@@ -467,7 +467,12 @@ async fn process_single_item(
 
             let is_gpu = matches!(
                 opts.video.codec,
-                VideoCodec::Av1Nvenc | VideoCodec::Av1Qsv | VideoCodec::Av1Amf
+                VideoCodec::Av1Nvenc
+                    | VideoCodec::Av1Qsv
+                    | VideoCodec::Av1Amf
+                    | VideoCodec::HevcNvenc
+                    | VideoCodec::HevcQsv
+                    | VideoCodec::HevcAmf
             );
             let args = build_video_ffmpeg_args(
                 &probe.info,
@@ -1263,5 +1268,63 @@ mod tests {
         .unwrap();
         assert_eq!(classify(&opus_info), Category::Audio);
         assert!(opus_info.streams.iter().any(|s| s.attached_pic));
+
+        // 6. Test real libx265 (HevcCpu) and hevc_qsv (when available on host)
+        let out_x265 = tmp.path().join("out_x265.mp4");
+        let mut x265_opts = vopts.clone();
+        x265_opts.codec = VideoCodec::HevcCpu;
+        let x265_args = build_video_ffmpeg_args(
+            &src_info,
+            out_x265.to_str().unwrap(),
+            &x265_opts,
+            &aopts,
+            true,
+        );
+        let x265_run = Command::new(&ffmpeg).args(&x265_args).output().unwrap();
+        assert!(
+            x265_run.status.success(),
+            "libx265 failed: {}",
+            String::from_utf8_lossy(&x265_run.stderr)
+        );
+        assert!(std::fs::metadata(&out_x265).unwrap().len() > 0);
+
+        let qsv_probe = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=256x256:d=0.1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "hevc_qsv",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        if qsv_probe.status.success() {
+            let out_qsv = tmp.path().join("out_hevc_qsv.mp4");
+            let mut qsv_opts = vopts.clone();
+            qsv_opts.codec = VideoCodec::HevcQsv;
+            let qsv_args = build_video_ffmpeg_args(
+                &src_info,
+                out_qsv.to_str().unwrap(),
+                &qsv_opts,
+                &aopts,
+                true,
+            );
+            let qsv_run = Command::new(&ffmpeg).args(&qsv_args).output().unwrap();
+            assert!(
+                qsv_run.status.success(),
+                "hevc_qsv failed: {}",
+                String::from_utf8_lossy(&qsv_run.stderr)
+            );
+            let qsv_size = std::fs::metadata(&out_qsv).unwrap().len();
+            assert!(qsv_size > 0 && qsv_size < src_info.size_bytes);
+        }
     }
 }

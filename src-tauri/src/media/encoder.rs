@@ -75,6 +75,29 @@ fn gpu_ref_quality(rate_control: VideoRateControl) -> u8 {
     }
 }
 
+fn hevc_ref_quality(rate_control: VideoRateControl) -> u8 {
+    match rate_control {
+        VideoRateControl::Basic(QualityTier::Low) => 24,
+        VideoRateControl::Basic(QualityTier::Medium) => 28,
+        VideoRateControl::Basic(QualityTier::High) => 32,
+        VideoRateControl::ConstantQuality(n) => n.clamp(20, 36),
+        VideoRateControl::VbrKbps(_) => 28,
+    }
+}
+
+fn push_vbv_cap(args: &mut Vec<String>, ref_kbps: Option<u32>) {
+    if let Some(rk) = ref_kbps {
+        let maxrate = ((rk as f64) * 1.6).round().max(1.0) as u32;
+        let bufsize = ((rk as f64) * 3.0).round().max(1.0) as u32;
+        args.extend([
+            "-maxrate".to_string(),
+            format!("{maxrate}k"),
+            "-bufsize".to_string(),
+            format!("{bufsize}k"),
+        ]);
+    }
+}
+
 fn is_51_side(layout: Option<&str>) -> bool {
     layout
         .map(|l| l.trim().eq_ignore_ascii_case("5.1(side)"))
@@ -358,16 +381,113 @@ pub fn build_video_ffmpeg_args(
                 }
             }
             args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
-            if let Some(rk) = ref_kbps {
-                let maxrate = ((rk as f64) * 1.6).round().max(1.0) as u32;
-                let bufsize = ((rk as f64) * 3.0).round().max(1.0) as u32;
-                args.extend([
-                    "-maxrate".to_string(),
-                    format!("{maxrate}k"),
-                    "-bufsize".to_string(),
-                    format!("{bufsize}k"),
-                ]);
+            push_vbv_cap(&mut args, ref_kbps);
+        }
+        VideoCodec::HevcCpu => {
+            let preset_str = match video_opts.rate_control {
+                VideoRateControl::Basic(_) => "medium",
+                _ => match video_opts.preset.unwrap_or(7) {
+                    5 => "slow",
+                    6 | 7 => "medium",
+                    8 => "fast",
+                    _ => "faster",
+                },
+            };
+            args.extend([
+                "-c:v".to_string(),
+                "libx265".to_string(),
+                "-preset".to_string(),
+                preset_str.to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend(["-b:v".to_string(), format!("{}k", kbps.max(1))]);
+                }
+                _ => {
+                    let crf = hevc_ref_quality(video_opts.rate_control);
+                    args.extend(["-crf".to_string(), crf.to_string()]);
+                }
             }
+            args.extend(["-pix_fmt".to_string(), "yuv420p10le".to_string()]);
+            push_vbv_cap(&mut args, ref_kbps);
+        }
+        VideoCodec::HevcQsv => {
+            args.extend([
+                "-c:v".to_string(),
+                "hevc_qsv".to_string(),
+                "-preset".to_string(),
+                "medium".to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend(["-b:v".to_string(), format!("{}k", kbps.max(1))]);
+                }
+                _ => {
+                    let gq = hevc_ref_quality(video_opts.rate_control);
+                    args.extend(["-global_quality".to_string(), gq.to_string()]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
+            push_vbv_cap(&mut args, ref_kbps);
+        }
+        VideoCodec::HevcNvenc => {
+            args.extend([
+                "-c:v".to_string(),
+                "hevc_nvenc".to_string(),
+                "-preset".to_string(),
+                "p5".to_string(),
+                "-tune".to_string(),
+                "hq".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend(["-b:v".to_string(), format!("{}k", kbps.max(1))]);
+                }
+                _ => {
+                    let cq = hevc_ref_quality(video_opts.rate_control);
+                    args.extend([
+                        "-cq".to_string(),
+                        cq.to_string(),
+                        "-b:v".to_string(),
+                        "0".to_string(),
+                    ]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
+            push_vbv_cap(&mut args, ref_kbps);
+        }
+        VideoCodec::HevcAmf => {
+            args.extend([
+                "-c:v".to_string(),
+                "hevc_amf".to_string(),
+                "-quality".to_string(),
+                "balanced".to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend([
+                        "-rc".to_string(),
+                        "vbr_peak".to_string(),
+                        "-b:v".to_string(),
+                        format!("{}k", kbps.max(1)),
+                    ]);
+                }
+                _ => {
+                    let qp = hevc_ref_quality(video_opts.rate_control);
+                    args.extend([
+                        "-rc".to_string(),
+                        "cqp".to_string(),
+                        "-qp_i".to_string(),
+                        qp.to_string(),
+                        "-qp_p".to_string(),
+                        qp.to_string(),
+                    ]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
+            push_vbv_cap(&mut args, ref_kbps);
         }
     }
 
@@ -442,9 +562,16 @@ pub fn build_video_ffmpeg_args(
         .streams
         .iter()
         .any(|s| s.codec_type.eq_ignore_ascii_case("subtitle"));
+    let is_hevc = matches!(
+        video_opts.codec,
+        VideoCodec::HevcCpu | VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf
+    );
     let (container, _) = video_output_container(info);
     match container {
         OutputContainer::Mp4 => {
+            if is_hevc {
+                args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
+            }
             if has_subs {
                 args.extend(["-c:s".to_string(), "mov_text".to_string()]);
             }
@@ -830,6 +957,69 @@ mod tests {
         assert!(amf_args.windows(2).any(|w| w == ["-qp_i", "136"]));
         assert!(amf_args.windows(2).any(|w| w == ["-qp_p", "136"]));
         assert!(amf_args.windows(2).any(|w| w == ["-qp_b", "136"]));
+    }
+
+    #[test]
+    fn hevc_cpu_and_gpu_builders_match_spec() {
+        let mp4_info =
+            parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json"))
+                .unwrap();
+        let mkv_info =
+            parse_ffprobe_json("cinema.mkv", include_str!("fixtures/cinemascope_1920x800.json"))
+                .unwrap();
+
+        let mut x265_basic = base_video_opts();
+        x265_basic.codec = VideoCodec::HevcCpu;
+        x265_basic.preset = Some(9); // Basic mode must ignore slider preset and use medium
+        let x265_args =
+            build_video_ffmpeg_args(&mp4_info, "tmp.mp4", &x265_basic, &base_audio_opts(), true);
+        assert!(x265_args.windows(2).any(|w| w == ["-c:v", "libx265"]));
+        assert!(x265_args.windows(2).any(|w| w == ["-preset", "medium"]));
+        assert!(x265_args.windows(2).any(|w| w == ["-crf", "28"]));
+        assert!(x265_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p10le"]));
+        assert!(x265_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+
+        let mut x265_adv = base_video_opts();
+        x265_adv.codec = VideoCodec::HevcCpu;
+        x265_adv.rate_control = VideoRateControl::ConstantQuality(22);
+        x265_adv.preset = Some(5);
+        let x265_mkv_args =
+            build_video_ffmpeg_args(&mkv_info, "tmp.mkv", &x265_adv, &base_audio_opts(), true);
+        assert!(x265_mkv_args.windows(2).any(|w| w == ["-preset", "slow"]));
+        assert!(x265_mkv_args.windows(2).any(|w| w == ["-crf", "22"]));
+        assert!(!x265_mkv_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+
+        let mut qsv = base_video_opts();
+        qsv.codec = VideoCodec::HevcQsv;
+        qsv.rate_control = VideoRateControl::Basic(QualityTier::Low);
+        let qsv_args =
+            build_video_ffmpeg_args(&mp4_info, "tmp.mp4", &qsv, &base_audio_opts(), true);
+        assert!(qsv_args.windows(2).any(|w| w == ["-c:v", "hevc_qsv"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-preset", "medium"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-global_quality", "24"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+
+        let mut nv = base_video_opts();
+        nv.codec = VideoCodec::HevcNvenc;
+        nv.rate_control = VideoRateControl::Basic(QualityTier::High);
+        let nv_args =
+            build_video_ffmpeg_args(&mp4_info, "tmp.mp4", &nv, &base_audio_opts(), false);
+        assert!(nv_args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+        assert!(nv_args.windows(2).any(|w| w == ["-cq", "32"]));
+        assert!(nv_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        assert!(nv_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+
+        let mut amf = base_video_opts();
+        amf.codec = VideoCodec::HevcAmf;
+        amf.rate_control = VideoRateControl::ConstantQuality(26);
+        let amf_args =
+            build_video_ffmpeg_args(&mp4_info, "tmp.mp4", &amf, &base_audio_opts(), true);
+        assert!(amf_args.windows(2).any(|w| w == ["-c:v", "hevc_amf"]));
+        assert!(amf_args.windows(2).any(|w| w == ["-rc", "cqp"]));
+        assert!(amf_args.windows(2).any(|w| w == ["-qp_i", "26"]));
+        assert!(amf_args.windows(2).any(|w| w == ["-qp_p", "26"]));
+        assert!(amf_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
     }
 
     #[test]

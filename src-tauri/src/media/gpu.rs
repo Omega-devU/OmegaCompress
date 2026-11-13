@@ -3,13 +3,20 @@ use tokio::sync::OnceCell;
 
 use crate::media::MediaError;
 
-const CANDIDATE_GPU_ENCODERS: [&str; 3] = ["av1_nvenc", "av1_qsv", "av1_amf"];
+const CANDIDATE_GPU_ENCODERS: [&str; 6] = [
+    "av1_nvenc",
+    "av1_qsv",
+    "av1_amf",
+    "hevc_nvenc",
+    "hevc_qsv",
+    "hevc_amf",
+];
 
 static GPU_ENCODERS_CACHE: OnceCell<Vec<String>> = OnceCell::const_new();
 
-/// Parses `ffmpeg -hide_banner -encoders` stdout and returns candidate AV1 hardware encoders
-/// compiled into the binary (`av1_nvenc`, `av1_qsv`, `av1_amf`), in deterministic order.
-pub fn parse_compiled_av1_gpu_encoders(encoders_stdout: &str) -> Vec<String> {
+/// Parses `ffmpeg -hide_banner -encoders` stdout and returns candidate AV1/HEVC hardware encoders
+/// compiled into the binary (`av1_nvenc`, `av1_qsv`, `av1_amf`, `hevc_nvenc`, `hevc_qsv`, `hevc_amf`).
+pub fn parse_compiled_gpu_encoders(encoders_stdout: &str) -> Vec<String> {
     let mut found = Vec::new();
     for line in encoders_stdout.lines() {
         let mut parts = line.split_whitespace();
@@ -54,7 +61,7 @@ async fn probe_gpu_encoders(app: &tauri::AppHandle) -> Result<Vec<String>, Media
     }
 
     let stdout = String::from_utf8_lossy(&list_output.stdout);
-    let candidates = parse_compiled_av1_gpu_encoders(&stdout);
+    let candidates = parse_compiled_gpu_encoders(&stdout);
     let mut working = Vec::new();
 
     for encoder in candidates {
@@ -102,7 +109,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_compiled_av1_gpu_encoders_from_ffmpeg_output() {
+    fn parses_compiled_av1_and_hevc_gpu_encoders_from_ffmpeg_output() {
         let sample = r#"
  Encoders:
  V..... = Video
@@ -118,22 +125,28 @@ mod tests {
  V....D av1_nvenc            NVIDIA NVENC AV1 encoder (codec av1)
  V....D av1_qsv              AV1 (Intel Quick Sync Video acceleration) (codec av1)
  V....D av1_amf              AMD AMF AV1 encoder (codec av1)
+ V....D hevc_nvenc           NVIDIA NVENC hevc encoder (codec hevc)
+ V..... hevc_qsv             HEVC (Intel Quick Sync Video acceleration) (codec hevc)
+ V....D hevc_amf             AMD AMF HEVC encoder (codec hevc)
  V....D libvpx-vp9           libvpx VP9 (codec vp9)
  A....D libopus              libopus Opus (codec opus)
 "#;
         assert_eq!(
-            parse_compiled_av1_gpu_encoders(sample),
+            parse_compiled_gpu_encoders(sample),
             vec![
                 "av1_nvenc".to_string(),
                 "av1_qsv".to_string(),
-                "av1_amf".to_string()
+                "av1_amf".to_string(),
+                "hevc_nvenc".to_string(),
+                "hevc_qsv".to_string(),
+                "hevc_amf".to_string(),
             ]
         );
     }
 
     #[test]
     fn ignores_non_video_or_unrelated_encoders() {
-        let sample = " A....D libopus\n V....D libsvtav1\n";
-        assert!(parse_compiled_av1_gpu_encoders(sample).is_empty());
+        let sample = " A....D libopus\n V....D libsvtav1\n V....D libx265\n";
+        assert!(parse_compiled_gpu_encoders(sample).is_empty());
     }
 }
