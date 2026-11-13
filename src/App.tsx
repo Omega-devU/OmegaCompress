@@ -10,7 +10,6 @@ import {
   Play,
   Save,
   Settings,
-  Shield,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -708,8 +707,12 @@ export function App() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-3 pb-2 space-y-2.5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <div className="p-1.5 rounded-xl bg-emerald-600 text-white shadow-xs">
-                <Shield className="w-4 h-4" />
+              <div className="p-1 rounded-xl bg-zinc-900 border border-zinc-800 shadow-xs">
+                <img
+                  src="/logo-icon.png"
+                  alt="OmegaCompress"
+                  className="w-8 h-8 object-contain"
+                />
               </div>
               <span className="font-bold tracking-tight text-base">OmegaCompress</span>
             </div>

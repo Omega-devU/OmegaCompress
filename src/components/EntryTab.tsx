@@ -8,7 +8,6 @@ import {
   Loader2,
   Music,
   Trash2,
-  Upload,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -174,19 +173,31 @@ export function EntryTab({
             : "border-slate-300 dark:border-zinc-700 bg-white/70 dark:bg-zinc-900/60"
         }`}
       >
-        <div
-          className={`p-3 rounded-xl ${
-            isDragging
-              ? "bg-emerald-500/20 text-emerald-500"
-              : "bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300"
-          }`}
-        >
-          {loading ? (
-            <Loader2 className="w-6 h-6 animate-spin text-emerald-500" />
-          ) : (
-            <Upload className="w-6 h-6 stroke-[1.75]" />
-          )}
-        </div>
+        {files.length === 0 ? (
+          <div className="p-3 rounded-2xl bg-zinc-900 border border-zinc-800 shadow-md relative flex items-center justify-center">
+            <img
+              src="/logo-full.png"
+              alt="OmegaCompress"
+              className={`w-28 h-28 sm:w-32 sm:h-32 object-contain ${
+                loading ? "opacity-40" : ""
+              }`}
+            />
+            {loading && (
+              <Loader2 className="w-8 h-8 animate-spin text-emerald-400 absolute" />
+            )}
+          </div>
+        ) : (
+          <div className="p-1.5 rounded-xl bg-zinc-900 border border-zinc-800 shadow-xs shrink-0 relative flex items-center justify-center">
+            <img
+              src="/logo-icon.png"
+              alt="OmegaCompress"
+              className={`w-10 h-10 object-contain ${loading ? "opacity-35" : ""}`}
+            />
+            {loading && (
+              <Loader2 className="w-5 h-5 animate-spin text-emerald-400 absolute" />
+            )}
+          </div>
+        )}
         <div className={files.length === 0 ? "space-y-1" : ""}>
           <p className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
             {loading
