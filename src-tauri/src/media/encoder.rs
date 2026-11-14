@@ -98,6 +98,33 @@ fn push_vbv_cap(args: &mut Vec<String>, ref_kbps: Option<u32>) {
     }
 }
 
+fn qsv_preset(preset: Option<u8>) -> &'static str {
+    match preset {
+        Some(5) => "slow",
+        Some(6 | 7) | None => "medium",
+        Some(8) => "fast",
+        Some(_) => "veryfast",
+    }
+}
+
+fn nvenc_preset(preset: Option<u8>) -> &'static str {
+    match preset {
+        Some(5) => "p7",
+        Some(6) => "p6",
+        Some(7) | None => "p5",
+        Some(8) => "p4",
+        Some(_) => "p3",
+    }
+}
+
+fn amf_preset(preset: Option<u8>) -> &'static str {
+    match preset {
+        Some(5 | 6) => "quality",
+        Some(7) | None => "balanced",
+        Some(_) => "speed",
+    }
+}
+
 fn is_51_side(layout: Option<&str>) -> bool {
     layout
         .map(|l| l.trim().eq_ignore_ascii_case("5.1(side)"))
@@ -105,7 +132,7 @@ fn is_51_side(layout: Option<&str>) -> bool {
 }
 
 /// Builds the full `ffmpeg` argument list for encoding a video file per Spec 4.2, 4.3, and 4.4.
-/// Set `prefer_10bit_gpu = true` normally (`p010le`); pass `false` only for 8-bit `nv12` GPU fallback.
+/// Uses `p010le` when `prefer_10bit_gpu` is true and the source video stream is 10-bit; otherwise `nv12`.
 pub fn build_video_ffmpeg_args(
     info: &MediaInfo,
     output_path: &str,
@@ -173,7 +200,15 @@ pub fn build_video_ffmpeg_args(
         _ => orig_video_kbps,
     };
 
-    let gpu_pix_fmt = if prefer_10bit_gpu { "p010le" } else { "nv12" };
+    let source_is_10bit = info
+        .primary_video_stream()
+        .and_then(|s| s.pix_fmt.as_deref())
+        .is_some_and(|pf| pf.contains("10"));
+    let gpu_pix_fmt = if prefer_10bit_gpu && source_is_10bit {
+        "p010le"
+    } else {
+        "nv12"
+    };
 
     match video_opts.codec {
         VideoCodec::Av1Cpu => {
@@ -289,7 +324,7 @@ pub fn build_video_ffmpeg_args(
                 "-c:v".to_string(),
                 "av1_nvenc".to_string(),
                 "-preset".to_string(),
-                "p5".to_string(),
+                nvenc_preset(video_opts.preset).to_string(),
                 "-tune".to_string(),
                 "hq".to_string(),
                 "-rc".to_string(),
@@ -326,7 +361,7 @@ pub fn build_video_ffmpeg_args(
                 "-c:v".to_string(),
                 "av1_qsv".to_string(),
                 "-preset".to_string(),
-                "medium".to_string(),
+                qsv_preset(video_opts.preset).to_string(),
             ]);
             match video_opts.rate_control {
                 VideoRateControl::VbrKbps(kbps) => {
@@ -338,15 +373,8 @@ pub fn build_video_ffmpeg_args(
                 }
             }
             args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
-            if let Some(rk) = ref_kbps {
-                let maxrate = ((rk as f64) * 1.6).round().max(1.0) as u32;
-                let bufsize = ((rk as f64) * 3.0).round().max(1.0) as u32;
-                args.extend([
-                    "-maxrate".to_string(),
-                    format!("{maxrate}k"),
-                    "-bufsize".to_string(),
-                    format!("{bufsize}k"),
-                ]);
+            if matches!(video_opts.rate_control, VideoRateControl::VbrKbps(_)) {
+                push_vbv_cap(&mut args, ref_kbps);
             }
         }
         VideoCodec::Av1Amf => {
@@ -354,7 +382,7 @@ pub fn build_video_ffmpeg_args(
                 "-c:v".to_string(),
                 "av1_amf".to_string(),
                 "-quality".to_string(),
-                "balanced".to_string(),
+                amf_preset(video_opts.preset).to_string(),
             ]);
             match video_opts.rate_control {
                 VideoRateControl::VbrKbps(kbps) => {
@@ -416,7 +444,7 @@ pub fn build_video_ffmpeg_args(
                 "-c:v".to_string(),
                 "hevc_qsv".to_string(),
                 "-preset".to_string(),
-                "medium".to_string(),
+                qsv_preset(video_opts.preset).to_string(),
             ]);
             match video_opts.rate_control {
                 VideoRateControl::VbrKbps(kbps) => {
@@ -428,14 +456,16 @@ pub fn build_video_ffmpeg_args(
                 }
             }
             args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
-            push_vbv_cap(&mut args, ref_kbps);
+            if matches!(video_opts.rate_control, VideoRateControl::VbrKbps(_)) {
+                push_vbv_cap(&mut args, ref_kbps);
+            }
         }
         VideoCodec::HevcNvenc => {
             args.extend([
                 "-c:v".to_string(),
                 "hevc_nvenc".to_string(),
                 "-preset".to_string(),
-                "p5".to_string(),
+                nvenc_preset(video_opts.preset).to_string(),
                 "-tune".to_string(),
                 "hq".to_string(),
                 "-rc".to_string(),
@@ -463,7 +493,7 @@ pub fn build_video_ffmpeg_args(
                 "-c:v".to_string(),
                 "hevc_amf".to_string(),
                 "-quality".to_string(),
-                "balanced".to_string(),
+                amf_preset(video_opts.preset).to_string(),
             ]);
             match video_opts.rate_control {
                 VideoRateControl::VbrKbps(kbps) => {
@@ -942,13 +972,15 @@ mod tests {
         assert!(nv_args.windows(2).any(|w| w == ["-tune", "hq"]));
         assert!(nv_args.windows(2).any(|w| w == ["-rc", "vbr"]));
         assert!(nv_args.windows(2).any(|w| w == ["-cq", "34"]));
-        assert!(nv_args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+        // progressive_mp4.json has no 10-bit pix_fmt, so GPU selects native nv12
+        assert!(nv_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
 
         let mut qsv = base_video_opts();
         qsv.codec = VideoCodec::Av1Qsv;
         let qsv_args = build_video_ffmpeg_args(&info, "tmp.mp4", &qsv, &base_audio_opts(), false);
         assert!(qsv_args.windows(2).any(|w| w == ["-global_quality:v", "34"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        assert!(!qsv_args.contains(&"-maxrate".to_string()));
 
         let mut amf = base_video_opts();
         amf.codec = VideoCodec::Av1Amf;
@@ -997,7 +1029,8 @@ mod tests {
         assert!(qsv_args.windows(2).any(|w| w == ["-c:v", "hevc_qsv"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-preset", "medium"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-global_quality:v", "24"]));
-        assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        assert!(!qsv_args.contains(&"-maxrate".to_string()));
         assert!(qsv_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
 
         let mut nv = base_video_opts();
@@ -1020,6 +1053,121 @@ mod tests {
         assert!(amf_args.windows(2).any(|w| w == ["-qp_i", "26"]));
         assert!(amf_args.windows(2).any(|w| w == ["-qp_p", "26"]));
         assert!(amf_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+    }
+
+    #[test]
+    fn gpu_uses_p010le_only_for_10bit_sources() {
+        let mut info10 =
+            parse_ffprobe_json("tenbit.mkv", include_str!("fixtures/progressive_mp4.json"))
+                .unwrap();
+        info10.streams[0].pix_fmt = Some("yuv420p10le".to_string());
+
+        let mut info8 = info10.clone();
+        info8.streams[0].pix_fmt = Some("yuv420p".to_string());
+
+        let mut opts = base_video_opts();
+        opts.codec = VideoCodec::HevcNvenc;
+
+        let args10 = build_video_ffmpeg_args(&info10, "out.mp4", &opts, &base_audio_opts(), true);
+        assert!(args10.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+
+        let args10_fallback =
+            build_video_ffmpeg_args(&info10, "out.mp4", &opts, &base_audio_opts(), false);
+        assert!(args10_fallback
+            .windows(2)
+            .any(|w| w == ["-pix_fmt", "nv12"]));
+
+        let args8 = build_video_ffmpeg_args(&info8, "out.mp4", &opts, &base_audio_opts(), true);
+        assert!(args8.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+    }
+
+    #[test]
+    fn qsv_vbv_cap_only_in_vbr_mode() {
+        let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json"))
+            .unwrap();
+
+        for codec in [VideoCodec::Av1Qsv, VideoCodec::HevcQsv] {
+            for rc in [
+                VideoRateControl::Basic(QualityTier::Medium),
+                VideoRateControl::ConstantQuality(26),
+            ] {
+                let mut opts = base_video_opts();
+                opts.codec = codec;
+                opts.rate_control = rc;
+                let args = build_video_ffmpeg_args(&info, "out.mp4", &opts, &base_audio_opts(), true);
+                assert!(!args.contains(&"-maxrate".to_string()));
+                assert!(!args.contains(&"-bufsize".to_string()));
+            }
+
+            let mut vbr_opts = base_video_opts();
+            vbr_opts.codec = codec;
+            vbr_opts.rate_control = VideoRateControl::VbrKbps(2500);
+            let vbr_args =
+                build_video_ffmpeg_args(&info, "out.mp4", &vbr_opts, &base_audio_opts(), true);
+            assert!(vbr_args.windows(2).any(|w| w == ["-b:v", "2500k"]));
+            assert!(vbr_args.windows(2).any(|w| w == ["-maxrate", "4000k"]));
+            assert!(vbr_args.windows(2).any(|w| w == ["-bufsize", "7500k"]));
+        }
+    }
+
+    #[test]
+    fn gpu_preset_mappings_nvenc_qsv_amf() {
+        let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json"))
+            .unwrap();
+
+        let qsv_cases = [
+            (Some(5), "slow"),
+            (Some(6), "medium"),
+            (Some(7), "medium"),
+            (None, "medium"),
+            (Some(8), "fast"),
+            (Some(9), "veryfast"),
+        ];
+        for codec in [VideoCodec::Av1Qsv, VideoCodec::HevcQsv] {
+            for (preset, expected) in qsv_cases {
+                let mut opts = base_video_opts();
+                opts.codec = codec;
+                opts.preset = preset;
+                let args = build_video_ffmpeg_args(&info, "out.mp4", &opts, &base_audio_opts(), true);
+                assert!(args.windows(2).any(|w| w == ["-preset", expected]));
+            }
+        }
+
+        let nvenc_cases = [
+            (Some(5), "p7"),
+            (Some(6), "p6"),
+            (Some(7), "p5"),
+            (None, "p5"),
+            (Some(8), "p4"),
+            (Some(9), "p3"),
+        ];
+        for codec in [VideoCodec::Av1Nvenc, VideoCodec::HevcNvenc] {
+            for (preset, expected) in nvenc_cases {
+                let mut opts = base_video_opts();
+                opts.codec = codec;
+                opts.preset = preset;
+                let args = build_video_ffmpeg_args(&info, "out.mp4", &opts, &base_audio_opts(), true);
+                assert!(args.windows(2).any(|w| w == ["-preset", expected]));
+            }
+        }
+
+        let amf_cases = [
+            (Some(5), "quality"),
+            (Some(6), "quality"),
+            (Some(7), "balanced"),
+            (None, "balanced"),
+            (Some(8), "speed"),
+            (Some(9), "speed"),
+        ];
+        for codec in [VideoCodec::Av1Amf, VideoCodec::HevcAmf] {
+            for (preset, expected) in amf_cases {
+                let mut opts = base_video_opts();
+                opts.codec = codec;
+                opts.preset = preset;
+                let args = build_video_ffmpeg_args(&info, "out.mp4", &opts, &base_audio_opts(), true);
+                assert!(args.windows(2).any(|w| w == ["-quality", expected]));
+            }
+        }
     }
 
     #[test]

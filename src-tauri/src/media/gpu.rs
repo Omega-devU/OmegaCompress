@@ -65,30 +65,62 @@ async fn probe_gpu_encoders(app: &tauri::AppHandle) -> Result<Vec<String>, Media
     let mut working = Vec::new();
 
     for encoder in candidates {
+        let nv12_args = [
+            "-hide_banner",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=320x240:d=0.1",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "nv12",
+            "-c:v",
+            &encoder,
+            "-f",
+            "null",
+            "-",
+        ];
         let test_output = app
             .shell()
             .sidecar("ffmpeg")
             .map_err(|e| MediaError::Sidecar(e.to_string()))?
-            .args([
-                "-hide_banner",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=black:s=256x256:d=0.1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                &encoder,
-                "-f",
-                "null",
-                "-",
-            ])
+            .args(nv12_args)
             .output()
             .await
             .map_err(|e| MediaError::Execution(e.to_string()))?;
 
         if test_output.status.success() {
+            working.push(encoder);
+            continue;
+        }
+
+        let fallback_args = [
+            "-hide_banner",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=320x240:d=0.1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            &encoder,
+            "-f",
+            "null",
+            "-",
+        ];
+        let fallback_output = app
+            .shell()
+            .sidecar("ffmpeg")
+            .map_err(|e| MediaError::Sidecar(e.to_string()))?
+            .args(fallback_args)
+            .output()
+            .await
+            .map_err(|e| MediaError::Execution(e.to_string()))?;
+
+        if fallback_output.status.success() {
             working.push(encoder);
         }
     }

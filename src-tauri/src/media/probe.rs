@@ -74,6 +74,8 @@ pub struct StreamInfo {
     pub channel_layout: Option<String>,
     pub attached_pic: bool,
     pub nb_frames: Option<u64>,
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +145,7 @@ struct RawStream {
     channel_layout: Option<String>,
     nb_frames: Option<serde_json::Value>,
     duration: Option<serde_json::Value>,
+    pix_fmt: Option<String>,
     disposition: Option<RawDisposition>,
 }
 
@@ -240,6 +243,7 @@ pub fn parse_ffprobe_json(path: &str, json: &str) -> Result<MediaInfo, MediaErro
             channel_layout: rs.channel_layout,
             attached_pic,
             nb_frames: parse_opt_u64(rs.nb_frames.as_ref()),
+            pix_fmt: rs.pix_fmt,
         });
     }
 
