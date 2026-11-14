@@ -82,6 +82,86 @@ async fn collect_input_files(paths: Vec<String>) -> Result<Vec<CollectedInput>, 
     .map_err(|e| format!("task join error: {e}"))?
 }
 
+#[tauri::command]
+fn open_folder_in_explorer(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    let dir: PathBuf = if p.is_file() || (!p.exists() && p.extension().is_some()) {
+        p.parent().map(|parent| parent.to_path_buf()).unwrap_or(p)
+    } else {
+        p
+    };
+
+    if !dir.is_dir() {
+        return Err(format!("Pasta não encontrada: {}", dir.display()));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let raw = dir.to_string_lossy().replace('/', "\\");
+        let win_dir = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+        std::process::Command::new("explorer.exe")
+            .arg(&win_dir)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir pasta no Explorer: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir pasta: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir pasta: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    Err("Plataforma não suportada para abrir pastas.".to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("URL inválida: apenas http:// ou https:// são permitidos.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir URL: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir URL: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir URL: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    Err("Plataforma não suportada para abrir URLs externas.".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -90,6 +170,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             collect_input_files,
+            open_folder_in_explorer,
+            open_external_url,
             media::probe::probe_file,
             media::gpu::detect_gpu,
             media::estimate::estimate_batch,

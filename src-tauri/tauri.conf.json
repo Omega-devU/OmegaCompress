@@ -13,10 +13,11 @@
     "windows": [
       {
         "title": "OmegaCompress",
-        "width": 1000,
-        "height": 700,
-        "minWidth": 720,
-        "minHeight": 520
+        "width": 1220,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 640,
+        "center": true
       }
     ],
     "security": {

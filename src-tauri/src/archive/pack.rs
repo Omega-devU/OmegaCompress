@@ -37,7 +37,7 @@ impl ArchiveFormat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackOptions {
     pub format: ArchiveFormat,
-    /// Compression level: `3..=19` for `.7z` Zstd / `.zst` (default `7`); `1..=9` for `.7z` LZMA2 (default `5`); ignored for `.zip` (`-mx=5`).
+    /// Compression level: `1..=19` for `.7z` Zstd / `.zst` (default `7`); `1..=9` for `.7z` LZMA2 (default `5`); ignored for `.zip` (`-mx=5`).
     pub level: Option<u8>,
     /// Optional AES-256 encryption password (not supported for `.zst`). Passed via stdin, never on CLI.
     pub password: Option<String>,
@@ -74,9 +74,9 @@ pub fn build_pack_args(
     match opts.format {
         ArchiveFormat::Zstd => {
             let level = opts.level.unwrap_or(7);
-            if !(3..=19).contains(&level) {
+            if !(1..=19).contains(&level) {
                 return Err(ArchiveError::InvalidInput(format!(
-                    "Zstd compression level must be between 3 and 19 (got {level})"
+                    "Zstd compression level must be between 1 and 19 (got {level})"
                 )));
             }
             args.push("-tzstd".to_string());
@@ -84,9 +84,9 @@ pub fn build_pack_args(
         }
         ArchiveFormat::SevenZip => {
             let level = opts.level.unwrap_or(7);
-            if !(3..=19).contains(&level) {
+            if !(1..=19).contains(&level) {
                 return Err(ArchiveError::InvalidInput(format!(
-                    "Zstd compression level must be between 3 and 19 (got {level})"
+                    "Zstd compression level must be between 1 and 19 (got {level})"
                 )));
             }
             args.push("-t7z".to_string());
@@ -479,12 +479,40 @@ mod tests {
             true,
             &PackOptions {
                 format: ArchiveFormat::SevenZip,
-                level: Some(2),
+                level: Some(0),
                 password: None,
                 archive_name: None,
             },
         );
         assert!(matches!(err_low, Err(ArchiveError::InvalidInput(_))));
+
+        let zst_lvl1 = build_pack_args(
+            Path::new("file.txt.zst"),
+            Path::new("file.txt"),
+            false,
+            &PackOptions {
+                format: ArchiveFormat::Zstd,
+                level: Some(1),
+                password: None,
+                archive_name: None,
+            },
+        )
+        .unwrap();
+        assert!(zst_lvl1.contains(&"-mx=1".to_string()));
+
+        let z7_lvl1 = build_pack_args(
+            arc,
+            list,
+            true,
+            &PackOptions {
+                format: ArchiveFormat::SevenZip,
+                level: Some(1),
+                password: None,
+                archive_name: None,
+            },
+        )
+        .unwrap();
+        assert!(z7_lvl1.contains(&"-mx=1".to_string()));
 
         // .zst rejects password
         let err_zst_pw = build_pack_args(
