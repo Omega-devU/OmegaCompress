@@ -29,3 +29,7 @@ dist-ssr
 
 # Local extra installers/archives
 /Adicional/
+
+# Portable bundle & archives
+/OmegaCompress_Portatil/
+/OmegaCompress_Portatil.*
