@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Cpu,
   Film,
+  HelpCircle,
   Image as ImageIcon,
   Lightbulb,
   Music,
@@ -22,6 +23,7 @@ import {
 } from "../types";
 import { formatBytes, getBasename } from "../utils/format";
 import { EstimationBar } from "./EstimationBar";
+import { HoverTooltip } from "./HoverTooltip";
 
 interface MediaTabProps {
   files: InputFileItem[];
@@ -130,8 +132,7 @@ export function MediaTab({
             Otimização Inteligente de Mídia
           </h2>
           <p className="text-sm text-slate-500 dark:text-zinc-400">
-            Categorias sem arquivos no lote ficam desabilitadas. Metadados são preservados por
-            padrão.
+            Ajuste formato, aceleração por GPU e nível de compressão para suas imagens, vídeos e áudios.
           </p>
         </div>
 
@@ -163,10 +164,10 @@ export function MediaTab({
       </div>
 
       {/* 3 Conditional Cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
         {/* IMAGE CARD */}
         <section
-          className={`rounded-2xl border p-5 space-y-4 transition-opacity ${
+          className={`rounded-2xl border border-t-4 border-t-sky-500 p-5 space-y-4 transition-opacity ${
             images.length === 0
               ? "opacity-45 pointer-events-none border-slate-200 dark:border-zinc-800 bg-slate-100/60 dark:bg-zinc-900/30"
               : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm"
@@ -197,28 +198,49 @@ export function MediaTab({
           )}
 
           {showImages && images.length > 0 && (
-            <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 rounded-xl border border-slate-200 dark:border-zinc-800 px-2.5 py-1 text-xs">
-              {images.map((item) => (
-                <label
-                  key={item.path}
-                  className="py-1.5 flex items-center justify-between gap-2 cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={item.included}
-                      onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
-                      className="accent-sky-600 shrink-0"
-                    />
-                    <span className="truncate" title={item.path}>
-                      {getBasename(item.path)}
+            <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 overflow-hidden text-xs">
+              <div className="px-2.5 py-2 border-b border-slate-200 dark:border-zinc-800 text-[11px] text-slate-600 dark:text-zinc-400">
+                Desmarque uma mídia abaixo se quiser mantê-la no tamanho/formato original (sem compressão):
+              </div>
+              <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 px-2.5 py-1">
+                {images.map((item) => (
+                  <label
+                    key={item.path}
+                    className="py-1.5 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={item.included}
+                        onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
+                        className="accent-sky-600 shrink-0"
+                      />
+                      <span
+                        className={`truncate ${
+                          item.included ? "" : "text-slate-400 dark:text-zinc-500"
+                        }`}
+                        title={item.path}
+                      >
+                        {getBasename(item.path)}
+                      </span>
                     </span>
-                  </span>
-                  <span className="text-slate-500 dark:text-zinc-400 shrink-0">
-                    {formatBytes(item.probe.size_bytes)}
-                  </span>
-                </label>
-              ))}
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                          item.included
+                            ? "bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                            : "bg-slate-200/80 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400"
+                        }`}
+                      >
+                        {item.included ? "Comprimir" : "Manter original"}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {formatBytes(item.probe.size_bytes)}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
             </div>
           )}
 
@@ -253,9 +275,12 @@ export function MediaTab({
 
           {config.image.enabled && images.length > 0 && (
             <div className="space-y-3 text-xs">
-              <div className="space-y-1.5">
-                <span className="font-medium text-slate-700 dark:text-zinc-300">
+              <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-sky-500 pl-2">
                   Qualidade ({config.image.useLegacyWebp ? "WebP" : "AVIF"})
+                  <HoverTooltip content="AVIF comprime até ~40–50% mais que JPEG mantendo ótima nitidez (~5–25 MB/s). WebP comprime mais rápido (~25–70 MB/s) para compatibilidade legada.">
+                    <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help" />
+                  </HoverTooltip>
                 </span>
                 <div className="grid grid-cols-3 gap-1.5">
                   {TIER_LABELS.map((t) => {
@@ -271,57 +296,72 @@ export function MediaTab({
                           ? 68
                           : 52;
                     return (
-                      <button
+                      <HoverTooltip
                         key={t.value}
-                        type="button"
-                        onClick={() =>
-                          onChange({ ...config, image: { ...config.image, tier: t.value } })
-                        }
-                        className={`p-2 rounded-xl border text-left transition-colors cursor-pointer ${
-                          config.image.tier === t.value
-                            ? "border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                            : "border-slate-200 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
-                        }`}
+                        className="w-full"
+                        content={`${t.title} (${t.subtitle}): fator Q ${q} em ${
+                          config.image.useLegacyWebp ? "WebP (~25–70 MB/s)" : "AVIF (~5–25 MB/s)"
+                        }.`}
                       >
-                        <div className="font-semibold">Q {q}</div>
-                        <div className="text-[11px] opacity-80">{t.title.split(" ")[0]}</div>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChange({ ...config, image: { ...config.image, tier: t.value } })
+                          }
+                          className={`w-full p-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                            config.image.tier === t.value
+                              ? "border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                              : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
+                          }`}
+                        >
+                          <div className="font-semibold">Q {q}</div>
+                          <div className="text-[11px] opacity-80">{t.title.split(" ")[0]}</div>
+                        </button>
+                      </HoverTooltip>
                     );
                   })}
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={config.image.useLegacyWebp}
-                  onChange={(e) =>
-                    onChange({
-                      ...config,
-                      image: { ...config.image, useLegacyWebp: e.target.checked },
-                    })
-                  }
-                  className="accent-sky-600"
-                />
-                Compatibilidade com dispositivos antigos (WebP)
-              </label>
-
-              {config.mode === "advanced" && (
-                <label className="flex items-start gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300 pt-2 border-t border-slate-100 dark:border-zinc-800">
+              <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-sky-500 pl-2">
+                  Opções Adicionais
+                </span>
+                <label className="flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
                   <input
                     type="checkbox"
-                    checked={config.image.stripMetadata}
+                    checked={config.image.useLegacyWebp}
                     onChange={(e) =>
                       onChange({
                         ...config,
-                        image: { ...config.image, stripMetadata: e.target.checked },
+                        image: { ...config.image, useLegacyWebp: e.target.checked },
                       })
                     }
-                    className="mt-0.5 accent-amber-600"
+                    className="accent-sky-600"
                   />
-                  <span>Excluir metadados EXIF e GPS</span>
+                  <span>Compatibilidade com dispositivos antigos (WebP)</span>
+                  <HoverTooltip content="Gera imagens WebP (~25–70 MB/s), suportadas em navegadores e aparelhos mais antigos, em vez de AVIF.">
+                    <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help shrink-0" />
+                  </HoverTooltip>
                 </label>
-              )}
+
+                {config.mode === "advanced" && (
+                  <label className="flex items-start gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300 pt-2 border-t border-slate-200/80 dark:border-zinc-800">
+                    <input
+                      type="checkbox"
+                      checked={config.image.stripMetadata}
+                      onChange={(e) =>
+                        onChange({
+                          ...config,
+                          image: { ...config.image, stripMetadata: e.target.checked },
+                        })
+                      }
+                      className="mt-0.5 accent-amber-600"
+                    />
+                    <span>Excluir metadados EXIF e GPS</span>
+                  </label>
+                )}
+              </div>
 
               <p className="text-[11px] text-slate-500 dark:text-zinc-400">
                 Arquivos já em AVIF, WebP, HEIC, JXL ou animados são mantidos intactos.
@@ -332,7 +372,7 @@ export function MediaTab({
 
         {/* VIDEO CARD */}
         <section
-          className={`rounded-2xl border p-5 space-y-4 transition-opacity ${
+          className={`rounded-2xl border border-t-4 border-t-violet-500 p-5 space-y-4 transition-opacity ${
             videos.length === 0
               ? "opacity-45 pointer-events-none border-slate-200 dark:border-zinc-800 bg-slate-100/60 dark:bg-zinc-900/30"
               : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm"
@@ -363,28 +403,49 @@ export function MediaTab({
           )}
 
           {showVideos && videos.length > 0 && (
-            <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 rounded-xl border border-slate-200 dark:border-zinc-800 px-2.5 py-1 text-xs">
-              {videos.map((item) => (
-                <label
-                  key={item.path}
-                  className="py-1.5 flex items-center justify-between gap-2 cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={item.included}
-                      onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
-                      className="accent-violet-600 shrink-0"
-                    />
-                    <span className="truncate" title={item.path}>
-                      {getBasename(item.path)}
+            <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 overflow-hidden text-xs">
+              <div className="px-2.5 py-2 border-b border-slate-200 dark:border-zinc-800 text-[11px] text-slate-600 dark:text-zinc-400">
+                Desmarque uma mídia abaixo se quiser mantê-la no tamanho/formato original (sem compressão):
+              </div>
+              <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 px-2.5 py-1">
+                {videos.map((item) => (
+                  <label
+                    key={item.path}
+                    className="py-1.5 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={item.included}
+                        onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
+                        className="accent-violet-600 shrink-0"
+                      />
+                      <span
+                        className={`truncate ${
+                          item.included ? "" : "text-slate-400 dark:text-zinc-500"
+                        }`}
+                        title={item.path}
+                      >
+                        {getBasename(item.path)}
+                      </span>
                     </span>
-                  </span>
-                  <span className="text-slate-500 dark:text-zinc-400 shrink-0">
-                    {formatBytes(item.probe.size_bytes)}
-                  </span>
-                </label>
-              ))}
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                          item.included
+                            ? "bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                            : "bg-slate-200/80 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400"
+                        }`}
+                      >
+                        {item.included ? "Comprimir" : "Manter original"}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {formatBytes(item.probe.size_bytes)}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
             </div>
           )}
 
@@ -420,8 +481,8 @@ export function MediaTab({
           {config.video.enabled && videos.length > 0 && (
             <div className="space-y-3 text-xs">
               {/* Video Codec Selector */}
-              <div className="space-y-1.5">
-                <span className="font-medium text-slate-700 dark:text-zinc-300">
+              <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
                   Formato de Vídeo
                 </span>
                 <div className="grid grid-cols-1 gap-1.5">
@@ -437,7 +498,7 @@ export function MediaTab({
                       className={`px-3 py-2 rounded-xl border text-left font-medium transition-colors cursor-pointer ${
                         codecFamily === opt.id
                           ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                          : "border-slate-200 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
+                          : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
                       }`}
                     >
                       {opt.label}
@@ -448,78 +509,93 @@ export function MediaTab({
 
               {/* Explicit Hardware (GPU) vs Processor (CPU) Toggle */}
               {codecFamily !== "vp9" && (
-                <div className="space-y-1.5">
-                  <span className="font-medium text-slate-700 dark:text-zinc-300">
+                <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                  <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
                     Processamento
                   </span>
                   <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      disabled={!anyGpuAvailable}
-                      onClick={() => {
-                        if (gpuAvailableForCodec) {
-                          onChange({
-                            ...config,
-                            video: {
-                              ...config.video,
-                              preferGpu: true,
-                              selectedGpuEncoder: activeGpuEncoder,
-                            },
-                          });
-                        } else if (codecFamily === "av1" && hasHevcGpu) {
-                          onChange({
-                            ...config,
-                            video: {
-                              ...config.video,
-                              codecFamily: "hevc",
-                              preferGpu: true,
-                              selectedGpuEncoder: hevcGpus[0],
-                              crfValue: 28,
-                            },
-                          });
-                        }
-                      }}
-                      className={`p-2 rounded-xl border-2 text-left transition-all ${
-                        !anyGpuAvailable
-                          ? "opacity-45 cursor-not-allowed border-slate-200 dark:border-zinc-800"
-                          : isUsingGpu
-                            ? "border-emerald-500 ring-2 ring-emerald-500/20 bg-emerald-500/10 cursor-pointer"
-                            : "border-emerald-500/40 hover:border-emerald-500 cursor-pointer"
-                      }`}
+                    <HoverTooltip
+                      className="w-full"
+                      content="Usa aceleração dedicada da placa de vídeo (~15 a 45 MB/s típicos). Muito mais rápida para processar lotes grandes."
                     >
-                      <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-zinc-100">
-                        <Zap className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                        GPU
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
-                        {activeGpuEncoder
-                          ? friendlyGpuName(activeGpuEncoder)
-                          : hasHevcGpu
-                            ? `H.265 · ${friendlyGpuName(hevcGpus[0])}`
-                            : "Indisponível"}
-                      </div>
-                    </button>
+                      <button
+                        type="button"
+                        disabled={!anyGpuAvailable}
+                        onClick={() => {
+                          if (gpuAvailableForCodec) {
+                            onChange({
+                              ...config,
+                              video: {
+                                ...config.video,
+                                preferGpu: true,
+                                selectedGpuEncoder: activeGpuEncoder,
+                              },
+                            });
+                          } else if (codecFamily === "av1" && hasHevcGpu) {
+                            onChange({
+                              ...config,
+                              video: {
+                                ...config.video,
+                                codecFamily: "hevc",
+                                preferGpu: true,
+                                selectedGpuEncoder: hevcGpus[0],
+                                crfValue: 28,
+                              },
+                            });
+                          }
+                        }}
+                        className={`w-full p-2 rounded-xl border-2 text-left transition-all ${
+                          !anyGpuAvailable
+                            ? "opacity-45 cursor-not-allowed border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+                            : isUsingGpu
+                              ? "border-violet-500 ring-2 ring-violet-500/20 bg-violet-500/10 cursor-pointer"
+                              : "border-violet-500/40 bg-white dark:bg-zinc-900 hover:border-violet-500 cursor-pointer"
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-zinc-100">
+                          <Zap className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                          GPU
+                        </div>
+                        <div className="text-[11px] text-violet-600 dark:text-violet-300 font-medium">
+                          Mais rápida
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-zinc-400 truncate">
+                          {activeGpuEncoder
+                            ? friendlyGpuName(activeGpuEncoder)
+                            : hasHevcGpu
+                              ? `H.265 · ${friendlyGpuName(hevcGpus[0])}`
+                              : "Indisponível"}
+                        </div>
+                      </button>
+                    </HoverTooltip>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onChange({
-                          ...config,
-                          video: { ...config.video, preferGpu: false },
-                        })
-                      }
-                      className={`p-2 rounded-xl border text-left transition-colors cursor-pointer ${
-                        !isUsingGpu
-                          ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                          : "border-slate-200 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
-                      }`}
+                    <HoverTooltip
+                      className="w-full"
+                      content="Usa o processador para máxima eficiência por bit (~1 a 8 MB/s típicos). Arquivos ficam um pouco menores, porém leva bem mais tempo."
                     >
-                      <div className="flex items-center gap-1.5 font-semibold">
-                        <Cpu className="w-3.5 h-3.5 text-violet-500 shrink-0" />
-                        CPU
-                      </div>
-                      <div className="text-[11px] opacity-80">Máxima compressão</div>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChange({
+                            ...config,
+                            video: { ...config.video, preferGpu: false },
+                          })
+                        }
+                        className={`w-full p-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                          !isUsingGpu
+                            ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                            : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 font-semibold">
+                          <Cpu className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                          CPU
+                        </div>
+                        <div className="text-[11px] opacity-85 leading-snug">
+                          Bem mais lenta, mas um pouco mais eficiente
+                        </div>
+                      </button>
+                    </HoverTooltip>
                   </div>
 
                   {matchingGpus.length > 1 && isUsingGpu && (
@@ -555,32 +631,51 @@ export function MediaTab({
 
               {/* Standard vs Advanced Quality */}
               {config.mode === "basic" ? (
-                <div className="space-y-1.5">
-                  <span className="font-medium text-slate-700 dark:text-zinc-300">
+                <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                  <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
                     Nível de Compressão
+                    <HoverTooltip
+                      content={
+                        isUsingGpu
+                          ? "Velocidade típica em GPU: ~15 a 45 MB/s. Baixa preserva mais detalhes; Alta prioriza menor tamanho."
+                          : "Velocidade típica em CPU: ~1 a 8 MB/s. Baixa preserva mais detalhes; Alta prioriza menor tamanho."
+                      }
+                    >
+                      <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help" />
+                    </HoverTooltip>
                   </span>
                   <div className="grid grid-cols-3 gap-1.5">
                     {TIER_LABELS.map((t) => (
-                      <button
+                      <HoverTooltip
                         key={t.value}
-                        type="button"
-                        onClick={() =>
-                          onChange({ ...config, video: { ...config.video, tier: t.value } })
-                        }
-                        className={`p-2 rounded-xl border text-left transition-colors cursor-pointer ${
-                          config.video.tier === t.value
-                            ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                            : "border-slate-200 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
-                        }`}
+                        className="w-full"
+                        content={`${t.title} (${t.subtitle}): ${
+                          isUsingGpu ? "~15–45 MB/s na GPU" : "~1–8 MB/s na CPU"
+                        }.`}
                       >
-                        <div className="font-semibold">{t.title.split(" ")[0]}</div>
-                        <div className="text-[11px] opacity-80">{t.subtitle}</div>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChange({ ...config, video: { ...config.video, tier: t.value } })
+                          }
+                          className={`w-full p-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                            config.video.tier === t.value
+                              ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                              : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
+                          }`}
+                        >
+                          <div className="font-semibold">{t.title.split(" ")[0]}</div>
+                          <div className="text-[11px] opacity-80">{t.subtitle}</div>
+                        </button>
+                      </HoverTooltip>
                     ))}
                   </div>
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-3">
+                  <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
+                    Qualidade e Velocidade
+                  </span>
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
@@ -590,7 +685,7 @@ export function MediaTab({
                       className={`py-1.5 px-2 rounded-lg border font-medium cursor-pointer ${
                         config.video.rateMode === "crf"
                           ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                          : "border-slate-200 dark:border-zinc-800"
+                          : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
                       }`}
                     >
                       Qualidade Constante
@@ -603,7 +698,7 @@ export function MediaTab({
                       className={`py-1.5 px-2 rounded-lg border font-medium cursor-pointer ${
                         config.video.rateMode === "vbr"
                           ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                          : "border-slate-200 dark:border-zinc-800"
+                          : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
                       }`}
                     >
                       Taxa Média (VBR)
@@ -659,9 +754,20 @@ export function MediaTab({
                     </div>
                   )}
 
-                  <div className="space-y-1">
-                    <div className="flex justify-between">
-                      <span>Velocidade de Codificação</span>
+                  <div className="space-y-1 pt-1">
+                    <div className="flex justify-between items-center">
+                      <span className="inline-flex items-center gap-1.5">
+                        Velocidade de Codificação
+                        <HoverTooltip
+                          content={
+                            isUsingGpu
+                              ? "Controla o preset da GPU (slow/p7 até fast/p3; ~15 a 60 MB/s). Mais lento melhora um pouco o tamanho do arquivo."
+                              : "Controla o preset da CPU (5 = mais lento ~1–2 MB/s e menor arquivo; 7 = equilibrado ~3–6 MB/s; 9 = mais rápido ~8–14 MB/s)."
+                          }
+                        >
+                          <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help" />
+                        </HoverTooltip>
+                      </span>
                       <span className="font-semibold">
                         {codecFamily === "vp9"
                           ? Math.min(4, Math.max(2, config.video.preset))
@@ -702,8 +808,8 @@ export function MediaTab({
               )}
 
               {/* Scale options */}
-              <div className="space-y-1.5">
-                <span className="font-medium text-slate-700 dark:text-zinc-300">
+              <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
                   Escala de Resolução
                 </span>
                 <select
@@ -754,7 +860,10 @@ export function MediaTab({
               </div>
 
               {config.mode === "advanced" && (
-                <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                  <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
+                    Opções Avançadas
+                  </span>
                   <label className="flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
                     <input
                       type="checkbox"
@@ -767,7 +876,10 @@ export function MediaTab({
                       }
                       className="accent-violet-600"
                     />
-                    Redução leve de ruído
+                    <span>Redução leve de ruído</span>
+                    <HoverTooltip content="Usa o filtro espacial/temporal hqdn3d do FFmpeg. Suaviza granulação sutil da imagem, podendo diminuir um pouco o tamanho final do vídeo (5%–15%) sem prejudicar a qualidade visual. (Roda na CPU antes da codificação.)">
+                      <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help shrink-0" />
+                    </HoverTooltip>
                   </label>
                   <label className="flex items-start gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
                     <input
@@ -791,7 +903,7 @@ export function MediaTab({
 
         {/* AUDIO CARD */}
         <section
-          className={`rounded-2xl border p-5 space-y-4 transition-opacity ${
+          className={`rounded-2xl border border-t-4 border-t-amber-500 p-5 space-y-4 transition-opacity ${
             audios.length === 0
               ? "opacity-45 pointer-events-none border-slate-200 dark:border-zinc-800 bg-slate-100/60 dark:bg-zinc-900/30"
               : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm"
@@ -822,28 +934,49 @@ export function MediaTab({
           )}
 
           {showAudios && audios.length > 0 && (
-            <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 rounded-xl border border-slate-200 dark:border-zinc-800 px-2.5 py-1 text-xs">
-              {audios.map((item) => (
-                <label
-                  key={item.path}
-                  className="py-1.5 flex items-center justify-between gap-2 cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={item.included}
-                      onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
-                      className="accent-amber-600 shrink-0"
-                    />
-                    <span className="truncate" title={item.path}>
-                      {getBasename(item.path)}
+            <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 overflow-hidden text-xs">
+              <div className="px-2.5 py-2 border-b border-slate-200 dark:border-zinc-800 text-[11px] text-slate-600 dark:text-zinc-400">
+                Desmarque uma mídia abaixo se quiser mantê-la no tamanho/formato original (sem compressão):
+              </div>
+              <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 px-2.5 py-1">
+                {audios.map((item) => (
+                  <label
+                    key={item.path}
+                    className="py-1.5 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={item.included}
+                        onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
+                        className="accent-amber-600 shrink-0"
+                      />
+                      <span
+                        className={`truncate ${
+                          item.included ? "" : "text-slate-400 dark:text-zinc-500"
+                        }`}
+                        title={item.path}
+                      >
+                        {getBasename(item.path)}
+                      </span>
                     </span>
-                  </span>
-                  <span className="text-slate-500 dark:text-zinc-400 shrink-0">
-                    {formatBytes(item.probe.size_bytes)}
-                  </span>
-                </label>
-              ))}
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                          item.included
+                            ? "bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                            : "bg-slate-200/80 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400"
+                        }`}
+                      >
+                        {item.included ? "Comprimir" : "Manter original"}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {formatBytes(item.probe.size_bytes)}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
             </div>
           )}
 
@@ -878,9 +1011,12 @@ export function MediaTab({
 
           {config.audio.enabled && audios.length > 0 && (
             <div className="space-y-3 text-xs">
-              <div className="space-y-1.5">
-                <span className="font-medium text-slate-700 dark:text-zinc-300">
+              <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-amber-500 pl-2">
                   Qualidade ({config.audio.useLegacyMp3 ? "MP3" : "Opus"})
+                  <HoverTooltip content="Opus entrega excelente qualidade mesmo em bitrates baixos (~20–45 MB/s). MP3 (~15–35 MB/s) é indicado apenas para aparelhos muito antigos.">
+                    <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help" />
+                  </HoverTooltip>
                 </span>
                 <div className="grid grid-cols-3 gap-1.5">
                   {TIER_LABELS.map((t) => {
@@ -896,66 +1032,83 @@ export function MediaTab({
                           ? "96k"
                           : "64k";
                     return (
-                      <button
+                      <HoverTooltip
                         key={t.value}
-                        type="button"
-                        onClick={() =>
-                          onChange({ ...config, audio: { ...config.audio, tier: t.value } })
-                        }
-                        className={`p-2 rounded-xl border text-left transition-colors cursor-pointer ${
-                          config.audio.tier === t.value
-                            ? "border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                            : "border-slate-200 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
-                        }`}
+                        className="w-full"
+                        content={`${t.title} (${t.subtitle}): ${kbps} em ${
+                          config.audio.useLegacyMp3
+                            ? "MP3 (~15–35 MB/s)"
+                            : "Opus (~20–45 MB/s)"
+                        }.`}
                       >
-                        <div className="font-semibold">{kbps}</div>
-                        <div className="text-[11px] opacity-80">{t.title.split(" ")[0]}</div>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChange({ ...config, audio: { ...config.audio, tier: t.value } })
+                          }
+                          className={`w-full p-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                            config.audio.tier === t.value
+                              ? "border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                              : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
+                          }`}
+                        >
+                          <div className="font-semibold">{kbps}</div>
+                          <div className="text-[11px] opacity-80">{t.title.split(" ")[0]}</div>
+                        </button>
+                      </HoverTooltip>
                     );
                   })}
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={config.audio.useLegacyMp3}
-                  onChange={(e) =>
-                    onChange({
-                      ...config,
-                      audio: { ...config.audio, useLegacyMp3: e.target.checked },
-                    })
-                  }
-                  className="accent-amber-600"
-                />
-                Compatibilidade com dispositivos antigos (MP3)
-              </label>
-
-              {config.audio.useLegacyMp3 && config.audio.tier === "high" && (
-                <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-300">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>
-                    O formato MP3 apresenta perda perceptível de agudos em taxas reduzidas.
-                  </span>
-                </div>
-              )}
-
-              {config.mode === "advanced" && (
-                <label className="flex items-start gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300 pt-2 border-t border-slate-100 dark:border-zinc-800">
+              <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-amber-500 pl-2">
+                  Opções Adicionais
+                </span>
+                <label className="flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
                   <input
                     type="checkbox"
-                    checked={config.audio.stripMetadata}
+                    checked={config.audio.useLegacyMp3}
                     onChange={(e) =>
                       onChange({
                         ...config,
-                        audio: { ...config.audio, stripMetadata: e.target.checked },
+                        audio: { ...config.audio, useLegacyMp3: e.target.checked },
                       })
                     }
-                    className="mt-0.5 accent-amber-600"
+                    className="accent-amber-600"
                   />
-                  <span>Excluir metadados (tags ID3/Vorbis)</span>
+                  <span>Compatibilidade com dispositivos antigos (MP3)</span>
+                  <HoverTooltip content="Usa MP3 em vez de Opus para rádios automotivos ou reprodutores antigos (~15–35 MB/s).">
+                    <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help shrink-0" />
+                  </HoverTooltip>
                 </label>
-              )}
+
+                {config.audio.useLegacyMp3 && config.audio.tier === "high" && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      O formato MP3 apresenta perda perceptível de agudos em taxas reduzidas.
+                    </span>
+                  </div>
+                )}
+
+                {config.mode === "advanced" && (
+                  <label className="flex items-start gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300 pt-2 border-t border-slate-200/80 dark:border-zinc-800">
+                    <input
+                      type="checkbox"
+                      checked={config.audio.stripMetadata}
+                      onChange={(e) =>
+                        onChange({
+                          ...config,
+                          audio: { ...config.audio, stripMetadata: e.target.checked },
+                        })
+                      }
+                      className="mt-0.5 accent-amber-600"
+                    />
+                    <span>Excluir metadados (tags ID3/Vorbis)</span>
+                  </label>
+                )}
+              </div>
             </div>
           )}
         </section>

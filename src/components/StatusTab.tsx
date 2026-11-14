@@ -45,6 +45,7 @@ interface StatusTabProps {
   archivePercent: number;
   stageStartedAt: number | null;
   finishedDurationSeconds: number | null;
+  fallbackOutputDir?: string;
   errorMessage: string | null;
   onCancel: () => void;
   onOpenArchive: (archivePath: string) => void;
@@ -66,6 +67,7 @@ export function StatusTab({
   archivePercent,
   stageStartedAt,
   finishedDurationSeconds,
+  fallbackOutputDir = "",
   errorMessage,
   onCancel,
   onOpenArchive,
@@ -129,7 +131,7 @@ export function StatusTab({
     ? getParentDir(finalizeResult.archive_path)
     : finalizeResult?.items[0]?.final_path
       ? getParentDir(finalizeResult.items[0].final_path)
-      : "";
+      : fallbackOutputDir;
 
   if (stage === "idle" && results.length === 0) {
     return (
@@ -298,25 +300,25 @@ export function StatusTab({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {finalizeResult?.archive_path && (
-                <button
-                  type="button"
-                  onClick={() => onOpenArchive(finalizeResult.archive_path!)}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold shadow-sm cursor-pointer"
-                >
-                  <PackageOpen className="w-4 h-4" />
-                  Abrir Pacote
-                </button>
-              )}
-
               {outputFolderToOpen && (
                 <button
                   type="button"
                   onClick={() => onOpenFolder(outputFolderToOpen)}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 text-sm font-semibold cursor-pointer"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold shadow-md cursor-pointer"
                 >
-                  <FolderOpen className="w-4 h-4 text-emerald-500" />
+                  <FolderOpen className="w-4 h-4" />
                   Abrir Pasta de Saída
+                </button>
+              )}
+
+              {finalizeResult?.archive_path && (
+                <button
+                  type="button"
+                  onClick={() => onOpenArchive(finalizeResult.archive_path!)}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-sm font-bold shadow-sm cursor-pointer"
+                >
+                  <PackageOpen className="w-4 h-4" />
+                  Abrir Pacote
                 </button>
               )}
 
@@ -384,7 +386,7 @@ export function StatusTab({
             </h3>
           </div>
 
-          <div className="max-h-[calc(100vh-300px)] min-h-[360px] overflow-y-auto divide-y divide-slate-200 dark:divide-zinc-800">
+          <div className="max-h-[42vh] overflow-y-auto divide-y divide-slate-200 dark:divide-zinc-800">
             {results.map((item) => {
               const isKept = item.status === "kept_original";
               const isDoc =

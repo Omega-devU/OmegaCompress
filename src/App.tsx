@@ -1,16 +1,19 @@
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  CheckCircle2,
   Film,
   FolderInput,
+  FolderOpen,
   Info,
   PackageOpen,
   Play,
   Save,
   Settings,
+  Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -26,6 +29,7 @@ import {
   matchingGpuEncoders,
   onArchiveProgress,
   onMediaProgress,
+  openFolderInExplorer,
   optimizeMediaBatch,
   previewArchiveEntry,
   probeFile,
@@ -146,6 +150,7 @@ export function App() {
 
   // Input queue
   const [files, setFiles] = useState<InputFileItem[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeProgressText, setProbeProgressText] = useState<string | null>(null);
   const [entryError, setEntryError] = useState<string | null>(null);
@@ -455,6 +460,78 @@ export function App() {
     [files, activeTab, openInBrowser, handleChangeWantPack],
   );
 
+  // Global Tauri native drag-and-drop listener so drops work from any tab
+  const onPathsAddedRef = useRef(handlePathsAdded);
+  const openInBrowserRef = useRef(openInBrowser);
+  const probingRef = useRef(probing);
+  const activeTabRef = useRef(activeTab);
+  const filesLengthRef = useRef(files.length);
+
+  useEffect(() => {
+    onPathsAddedRef.current = handlePathsAdded;
+  }, [handlePathsAdded]);
+
+  useEffect(() => {
+    openInBrowserRef.current = openInBrowser;
+  }, [openInBrowser]);
+
+  useEffect(() => {
+    probingRef.current = probing;
+  }, [probing]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    filesLengthRef.current = files.length;
+  }, [files.length]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setIsDragging(true);
+        } else if (payload.type === "leave") {
+          setIsDragging(false);
+        } else if (payload.type === "drop") {
+          setIsDragging(false);
+          if (probingRef.current || payload.paths.length === 0) return;
+
+          const paths = payload.paths;
+          const isSingleArchive = paths.length === 1 && isArchivePath(paths[0]);
+
+          if (activeTabRef.current === "browser" && isSingleArchive) {
+            void openInBrowserRef.current(paths[0], null);
+            return;
+          }
+
+          if (!(isSingleArchive && filesLengthRef.current === 0)) {
+            setActiveTab("entry");
+          }
+          void onPathsAddedRef.current(paths);
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const handleToggleMediaIncluded = useCallback((path: string, included: boolean) => {
     setFiles((prev) =>
       prev.map((item) => (item.path === path ? { ...item, included } : item)),
@@ -730,9 +807,9 @@ export function App() {
 
   const handleOpenFolder = useCallback(async (dirPath: string) => {
     try {
-      await openPath(dirPath);
-    } catch {
-      // Ignore if OS blocks opener
+      await openFolderInExplorer(dirPath);
+    } catch (err) {
+      setExecError(parseCommandError(err).message);
     }
   }, []);
 
@@ -745,6 +822,30 @@ export function App() {
     packConfig.encrypt &&
     resolveEffectivePackFormat(packConfig) !== "zst" &&
     (!packConfig.password || packConfig.password !== packConfig.passwordConfirm);
+
+  const totalEntryBytes = useMemo(
+    () => files.reduce((acc, f) => acc + f.probe.size_bytes, 0),
+    [files],
+  );
+
+  const completionOutputDir = useMemo(() => {
+    if (finalizeResult?.archive_path) {
+      return getParentDir(finalizeResult.archive_path);
+    }
+    const firstFinal = finalizeResult?.items.find((i) => i.final_path)?.final_path;
+    if (firstFinal) return getParentDir(firstFinal);
+    return effectiveTargetDir;
+  }, [finalizeResult, effectiveTargetDir]);
+
+  const completionSavedPct = useMemo(() => {
+    const orig = execResults.reduce((acc, r) => acc + r.originalBytes, 0);
+    if (orig <= 0) return 0;
+    const finalBytes =
+      finalizeResult?.archive_size_bytes != null
+        ? finalizeResult.archive_size_bytes
+        : execResults.reduce((acc, r) => acc + r.outputBytes, 0);
+    return ((orig - finalBytes) / orig) * 100;
+  }, [finalizeResult, execResults]);
 
   const estMin = estimate?.total_min_bytes ?? 0;
   const estMax = estimate?.total_max_bytes ?? 0;
@@ -765,7 +866,11 @@ export function App() {
     { id: "entry", label: `📥 Entrada (${files.length})`, Icon: FolderInput },
     { id: "media", label: "🎛️ Mídia", Icon: Film },
     { id: "output", label: "💾 Saída e Compactação", Icon: Save },
-    { id: "status", label: "📊 Status / Resultado", Icon: BarChart3 },
+    {
+      id: "status",
+      label: execStage === "done" ? "📊 Status / Resultado ✓" : "📊 Status / Resultado",
+      Icon: BarChart3,
+    },
     { id: "browser", label: "🗂️ Abrir Pacote", Icon: PackageOpen },
     { id: "settings", label: "⚙️ Configurações", Icon: Settings },
     { id: "about", label: "ℹ️ Sobre", Icon: Info },
@@ -773,10 +878,27 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
+      {/* Global Drag Overlay when dragging over a non-entry tab */}
+      {isDragging && activeTab !== "entry" && (
+        <div className="fixed inset-0 z-50 pointer-events-none flex items-center justify-center bg-emerald-950/55 backdrop-blur-xs p-6">
+          <div className="rounded-3xl border-2 border-dashed border-emerald-400 bg-zinc-900/95 px-8 py-6 text-center shadow-2xl space-y-2 max-w-md">
+            <Upload className="w-10 h-10 text-emerald-400 mx-auto" />
+            <div className="text-lg font-bold text-white">
+              {activeTab === "browser"
+                ? "Solte um pacote para abrir ou arquivos para adicionar à fila"
+                : "Solte aqui para adicionar arquivos à fila"}
+            </div>
+            <p className="text-xs text-zinc-300">
+              Você será levado automaticamente para a aba Entrada após soltar os arquivos.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Top Bar + Always-Visible Navigation Tabs */}
       <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-zinc-800/90 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-xs">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-3 pb-2 space-y-2.5">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <div className="p-1 rounded-xl bg-zinc-900 border border-zinc-800 shadow-xs">
                 <img
@@ -796,6 +918,39 @@ export function App() {
               >
                 Processando em andamento · Ver Status
               </button>
+            )}
+
+            {execStage === "done" && (
+              <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span className="font-bold text-emerald-800 dark:text-emerald-300">
+                  ✅ Processamento Concluído!
+                </span>
+                {completionSavedPct > 0.1 && (
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                    (-{completionSavedPct.toFixed(1)}%)
+                  </span>
+                )}
+                {completionOutputDir && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenFolder(completionOutputDir)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Abrir Pasta de Saída
+                  </button>
+                )}
+                {activeTab !== "status" && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("status")}
+                    className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-zinc-900/90 hover:bg-white dark:hover:bg-zinc-800 text-emerald-700 dark:text-emerald-300 font-semibold border border-emerald-500/30 transition cursor-pointer"
+                  >
+                    Ver Resultado
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -837,6 +992,7 @@ export function App() {
           <EntryTab
             files={files}
             loading={probing}
+            isDragging={isDragging}
             progressText={probeProgressText}
             error={entryError}
             onPathsAdded={handlePathsAdded}
@@ -888,6 +1044,7 @@ export function App() {
             archivePercent={archivePercent}
             stageStartedAt={stageStartedAt}
             finishedDurationSeconds={finishedDurationSeconds}
+            fallbackOutputDir={effectiveTargetDir}
             errorMessage={execError}
             onCancel={() => cancelMediaBatch().catch(() => {})}
             onOpenArchive={(archivePath) =>
@@ -1049,24 +1206,32 @@ export function App() {
             <div className="flex items-center gap-5 ml-auto">
               {files.length > 0 && (
                 <div className="text-right">
-                  <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
-                    {estimating ? "Calculando estimativa..." : "Estimativa Final"}
+                  <div className="flex items-center justify-end gap-2 text-xs font-medium text-slate-500 dark:text-zinc-400">
+                    <span className="text-sky-600 dark:text-sky-400 font-semibold">
+                      Entrada: {formatBytes(totalEntryBytes)}
+                    </span>
+                    <span>·</span>
+                    <span>{estimating ? "Calculando estimativa..." : "Estimativa Final"}</span>
                   </div>
-                  <div className="text-xl sm:text-2xl font-extrabold text-emerald-600 dark:text-emerald-400 leading-tight">
+                  <div className="text-base sm:text-lg font-extrabold text-emerald-600 dark:text-emerald-400 leading-tight">
                     {estimate ? (
                       estMin === estMax ? (
                         <>
                           ~{formatBytes(estMin)}{" "}
-                          <span className="text-sm font-bold">(-{estSavedPct.toFixed(0)}%)</span>
+                          <span className="text-xs sm:text-sm font-bold">
+                            (-{estSavedPct.toFixed(0)}%)
+                          </span>
                         </>
                       ) : (
                         <>
                           {formatBytes(estMin)} – {formatBytes(estMax)}{" "}
-                          <span className="text-sm font-bold">(-{estSavedPct.toFixed(0)}%)</span>
+                          <span className="text-xs sm:text-sm font-bold">
+                            (-{estSavedPct.toFixed(0)}%)
+                          </span>
                         </>
                       )
                     ) : (
-                      formatBytes(files.reduce((a, f) => a + f.probe.size_bytes, 0))
+                      formatBytes(totalEntryBytes)
                     )}
                   </div>
                 </div>

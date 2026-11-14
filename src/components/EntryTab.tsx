@@ -10,8 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Category, InputFileItem } from "../types";
 import { formatBytes, getBasename } from "../utils/format";
@@ -19,6 +18,7 @@ import { formatBytes, getBasename } from "../utils/format";
 interface EntryTabProps {
   files: InputFileItem[];
   loading: boolean;
+  isDragging: boolean;
   progressText: string | null;
   error: string | null;
   onPathsAdded: (paths: string[]) => void;
@@ -37,6 +37,7 @@ function categoryIcon(cat: Category) {
 export function EntryTab({
   files,
   loading,
+  isDragging,
   progressText,
   error,
   onPathsAdded,
@@ -44,40 +45,13 @@ export function EntryTab({
   onRemovePaths,
   onClearAll,
 }: EntryTabProps) {
-  const [isDragging, setIsDragging] = useState(false);
   const [selectedForRemoval, setSelectedForRemoval] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let active = true;
-
-    getCurrentWebview()
-      .onDragDropEvent((event) => {
-        if (!active || loading) return;
-        if (event.payload.type === "enter" || event.payload.type === "over") {
-          setIsDragging(true);
-        } else if (event.payload.type === "leave") {
-          setIsDragging(false);
-        } else if (event.payload.type === "drop") {
-          setIsDragging(false);
-          if (event.payload.paths.length > 0) {
-            onPathsAdded(event.payload.paths);
-          }
-        }
-      })
-      .then((fn) => {
-        if (active) unlisten = fn;
-        else fn();
-      });
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [loading, onPathsAdded]);
 
   const mediaFiles = files.filter((f) => f.probe.category !== "Other");
   const docFiles = files.filter((f) => f.probe.category === "Other");
+  const totalEntryBytes = files.reduce((s, f) => s + f.probe.size_bytes, 0);
+  const mediaTotalBytes = mediaFiles.reduce((s, f) => s + f.probe.size_bytes, 0);
+  const docTotalBytes = docFiles.reduce((s, f) => s + f.probe.size_bytes, 0);
 
   async function pickFiles() {
     const selected = await open({
@@ -139,7 +113,17 @@ export function EntryTab({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {files.length > 0 && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-sky-500/12 border border-sky-500/25 text-xs">
+              <span className="text-slate-600 dark:text-zinc-300 font-medium">
+                Tamanho Total na Entrada:
+              </span>
+              <span className="font-bold text-sky-600 dark:text-sky-400">
+                {formatBytes(totalEntryBytes)}
+              </span>
+            </div>
+          )}
           <button
             type="button"
             disabled={loading || selectedForRemoval.size === 0}
@@ -222,16 +206,21 @@ export function EntryTab({
       {/* Media Group */}
       {mediaFiles.length > 0 && (
         <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between bg-slate-50/70 dark:bg-zinc-950/40">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-zinc-950/40">
             <div className="flex items-center gap-2">
               <Film className="w-4 h-4 text-violet-500" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
                 Mídias (Imagem, Vídeo, Áudio) — {mediaFiles.length}
               </h3>
             </div>
-            <span className="text-xs text-slate-500 dark:text-zinc-400">
-              Marque para otimizar na aba Mídia (desmarcadas permanecem originais)
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-slate-500 dark:text-zinc-400">
+                Desmarque para manter o arquivo original sem comprimir
+              </span>
+              <span className="text-xs font-semibold text-violet-600 dark:text-violet-400">
+                {formatBytes(mediaTotalBytes)}
+              </span>
+            </div>
           </div>
 
           <div className="divide-y divide-slate-100 dark:divide-zinc-800/80 max-h-64 overflow-y-auto">
@@ -250,8 +239,12 @@ export function EntryTab({
                   <div className="flex items-center gap-3 min-w-0">
                     <label
                       onClick={(e) => e.stopPropagation()}
-                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-100 dark:bg-zinc-800 cursor-pointer shrink-0 select-none"
-                      title="Incluir na otimização de mídia"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cursor-pointer shrink-0 select-none ${
+                        item.included
+                          ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400"
+                      }`}
+                      title="Marcar ou desmarcar otimização desta mídia"
                     >
                       <input
                         type="checkbox"
@@ -259,8 +252,8 @@ export function EntryTab({
                         onChange={(e) => onToggleMediaIncluded(item.path, e.target.checked)}
                         className="accent-emerald-600"
                       />
-                      <span className="text-[11px] font-medium text-slate-700 dark:text-zinc-300">
-                        Otimizar
+                      <span className="text-[11px] font-medium">
+                        {item.included ? "Comprimir mídia" : "Não comprimir (manter original)"}
                       </span>
                     </label>
                     {categoryIcon(item.probe.category)}
@@ -269,7 +262,7 @@ export function EntryTab({
                         className={`text-sm font-medium truncate ${
                           item.included
                             ? "text-slate-800 dark:text-zinc-100"
-                            : "text-slate-400 dark:text-zinc-500 line-through"
+                            : "text-slate-400 dark:text-zinc-500"
                         }`}
                         title={item.path}
                       >
@@ -282,7 +275,7 @@ export function EntryTab({
                   </div>
 
                   <div className="flex items-center gap-3 shrink-0">
-                    <span className="text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
                       {formatBytes(item.probe.size_bytes)}
                     </span>
                     <button
@@ -314,8 +307,8 @@ export function EntryTab({
                 Documentos e Outros Arquivos — {docFiles.length}
               </h3>
             </div>
-            <span className="text-xs font-medium text-slate-600 dark:text-zinc-300">
-              {formatBytes(docFiles.reduce((s, d) => s + d.probe.size_bytes, 0))}
+            <span className="text-xs font-semibold text-sky-600 dark:text-sky-400">
+              {formatBytes(docTotalBytes)}
             </span>
           </div>
 
@@ -356,7 +349,7 @@ export function EntryTab({
                   </div>
 
                   <div className="flex items-center gap-3 shrink-0">
-                    <span className="text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
                       {formatBytes(item.probe.size_bytes)}
                     </span>
                     <button

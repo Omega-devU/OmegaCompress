@@ -1,4 +1,5 @@
-import { Cpu, HardDrive, Package, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { Coffee, Cpu, HardDrive, Package, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { openExternalUrl } from "../api";
 
 interface AboutTabProps {
   gpuEncoders: string[];
@@ -32,7 +33,7 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
   return (
     <div className="space-y-5 max-w-3xl mx-auto">
       {/* App Summary */}
-      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-5">
+      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
             <h2 className="text-2xl font-extrabold text-slate-900 dark:text-zinc-100">
@@ -47,37 +48,30 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
           </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div className="flex items-center gap-4 bg-zinc-900 border border-zinc-800 rounded-2xl p-3 shadow-xs">
-            <img
-              src="/logo-full.png"
-              alt="OmegaCompress — Versão com legenda"
-              className="w-20 h-20 object-contain shrink-0"
-            />
-            <div>
-              <div className="text-sm font-bold text-white">Logotipo Principal</div>
-              <div className="text-xs text-zinc-400">Identidade completa com legenda</div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-4 bg-zinc-900 border border-zinc-800 rounded-2xl p-3 shadow-xs">
-            <img
-              src="/logo-icon.png"
-              alt="OmegaCompress — Versão sem legenda"
-              className="w-20 h-20 object-contain shrink-0"
-            />
-            <div>
-              <div className="text-sm font-bold text-white">Ícone Oficial</div>
-              <div className="text-xs text-zinc-400">Símbolo compacto do aplicativo</div>
-            </div>
-          </div>
-        </div>
-
         <div className="flex items-start gap-2.5 rounded-xl bg-emerald-500/8 border border-emerald-500/20 p-3.5 text-sm text-slate-700 dark:text-zinc-300">
           <ShieldCheck className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
           <span>
             Todos os arquivos são processados exclusivamente no seu computador. Nenhuma mídia ou documento é enviado para a internet.
           </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3">
+          <div className="space-y-0.5">
+            <div className="text-sm font-bold text-slate-900 dark:text-zinc-100">
+              Gostou do OmegaCompress?
+            </div>
+            <p className="text-xs text-slate-600 dark:text-zinc-400">
+              Ajude a manter o desenvolvimento gratuito e sem anúncios pagando um café no Ko-fi.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => openExternalUrl("https://ko-fi.com/omegacompress").catch(() => {})}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-bold shadow-xs cursor-pointer shrink-0"
+          >
+            <Coffee className="w-4 h-4" />
+            ☕ Apoiar o OmegaCompress no Ko-fi
+          </button>
         </div>
       </section>
 

@@ -315,7 +315,7 @@ export async function finalizeBatchOutput(
               ? 5
               : effectiveFormat === "7z_lzma2"
                 ? Math.min(9, Math.max(1, packConfig.level))
-                : Math.min(19, Math.max(3, packConfig.level)),
+                : Math.min(19, Math.max(1, packConfig.level)),
           password:
             effectiveFormat !== "zst" && packConfig.encrypt && packConfig.password
               ? packConfig.password
@@ -366,6 +366,14 @@ export async function previewArchiveEntry(
 
 export async function cleanupPreviewTemp(): Promise<void> {
   return invoke<void>("cleanup_preview_temp");
+}
+
+export async function openFolderInExplorer(path: string): Promise<void> {
+  return invoke<void>("open_folder_in_explorer", { path });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>("open_external_url", { url });
 }
 
 export function onMediaProgress(
