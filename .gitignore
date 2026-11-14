@@ -33,3 +33,6 @@ dist-ssr
 # Portable bundle & archives
 /OmegaCompress_Portatil/
 /OmegaCompress_Portatil.*
+
+/*.lnk
+/OmegaCompress_*-setup.exe
