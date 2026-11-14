@@ -144,9 +144,7 @@ function toBackendMediaOptions(
     config.mode === "advanced"
       ? videoCodec === "vp9"
         ? Math.min(4, Math.max(2, config.video.preset))
-        : videoCodec === "av1_cpu" || videoCodec === "hevc_cpu"
-          ? Math.min(9, Math.max(5, config.video.preset))
-          : null
+        : Math.min(9, Math.max(5, config.video.preset))
       : null;
 
   return {
@@ -156,7 +154,7 @@ function toBackendMediaOptions(
       rate_control: rateControl,
       preset,
       scale: config.video.scaleMode,
-      denoise_enabled: config.video.denoise,
+      denoise_enabled: config.mode === "advanced" ? config.video.denoise : false,
       strip_metadata: config.mode === "advanced" ? config.video.stripMetadata : false,
     },
     audio: {

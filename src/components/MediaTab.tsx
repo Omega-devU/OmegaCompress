@@ -80,8 +80,10 @@ export function MediaTab({
 
   const codecFamily = config.video.codecFamily;
   const matchingGpus = matchingGpuEncoders(gpuEncoders, codecFamily);
-  const hasHevcGpu = matchingGpuEncoders(gpuEncoders, "hevc").length > 0;
+  const hevcGpus = matchingGpuEncoders(gpuEncoders, "hevc");
+  const hasHevcGpu = hevcGpus.length > 0;
   const gpuAvailableForCodec = matchingGpus.length > 0;
+  const anyGpuAvailable = gpuEncoders.length > 0;
   const activeGpuEncoder =
     config.video.selectedGpuEncoder && matchingGpus.includes(config.video.selectedGpuEncoder)
       ? config.video.selectedGpuEncoder
@@ -453,19 +455,32 @@ export function MediaTab({
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
-                      disabled={!gpuAvailableForCodec}
-                      onClick={() =>
-                        onChange({
-                          ...config,
-                          video: {
-                            ...config.video,
-                            preferGpu: true,
-                            selectedGpuEncoder: activeGpuEncoder,
-                          },
-                        })
-                      }
+                      disabled={!anyGpuAvailable}
+                      onClick={() => {
+                        if (gpuAvailableForCodec) {
+                          onChange({
+                            ...config,
+                            video: {
+                              ...config.video,
+                              preferGpu: true,
+                              selectedGpuEncoder: activeGpuEncoder,
+                            },
+                          });
+                        } else if (codecFamily === "av1" && hasHevcGpu) {
+                          onChange({
+                            ...config,
+                            video: {
+                              ...config.video,
+                              codecFamily: "hevc",
+                              preferGpu: true,
+                              selectedGpuEncoder: hevcGpus[0],
+                              crfValue: 28,
+                            },
+                          });
+                        }
+                      }}
                       className={`p-2 rounded-xl border-2 text-left transition-all ${
-                        !gpuAvailableForCodec
+                        !anyGpuAvailable
                           ? "opacity-45 cursor-not-allowed border-slate-200 dark:border-zinc-800"
                           : isUsingGpu
                             ? "border-emerald-500 ring-2 ring-emerald-500/20 bg-emerald-500/10 cursor-pointer"
@@ -479,7 +494,9 @@ export function MediaTab({
                       <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
                         {activeGpuEncoder
                           ? friendlyGpuName(activeGpuEncoder)
-                          : "Indisponível"}
+                          : hasHevcGpu
+                            ? `H.265 · ${friendlyGpuName(hevcGpus[0])}`
+                            : "Indisponível"}
                       </div>
                     </button>
 
@@ -642,47 +659,45 @@ export function MediaTab({
                     </div>
                   )}
 
-                  {!isUsingGpu && (
-                    <div className="space-y-1">
-                      <div className="flex justify-between">
-                        <span>Velocidade de Codificação</span>
-                        <span className="font-semibold">
-                          {codecFamily === "vp9"
-                            ? Math.min(4, Math.max(2, config.video.preset))
-                            : Math.min(9, Math.max(5, config.video.preset))}
-                          {codecFamily !== "vp9" && config.video.preset === 7
-                            ? " · Equilibrado"
-                            : ""}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={codecFamily === "vp9" ? 2 : 5}
-                        max={codecFamily === "vp9" ? 4 : 9}
-                        value={
-                          codecFamily === "vp9"
-                            ? Math.min(4, Math.max(2, config.video.preset))
-                            : Math.min(9, Math.max(5, config.video.preset))
-                        }
-                        onChange={(e) =>
-                          onChange({
-                            ...config,
-                            video: { ...config.video, preset: Number(e.target.value) },
-                          })
-                        }
-                        className="w-full accent-violet-600"
-                      />
-                      {codecFamily !== "vp9" && (
-                        <div className="flex justify-between text-[10px] text-slate-400">
-                          <span>Mais lento</span>
-                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                            Recomendado
-                          </span>
-                          <span>Mais rápido</span>
-                        </div>
-                      )}
+                  <div className="space-y-1">
+                    <div className="flex justify-between">
+                      <span>Velocidade de Codificação</span>
+                      <span className="font-semibold">
+                        {codecFamily === "vp9"
+                          ? Math.min(4, Math.max(2, config.video.preset))
+                          : Math.min(9, Math.max(5, config.video.preset))}
+                        {codecFamily !== "vp9" && config.video.preset === 7
+                          ? " · Equilibrado"
+                          : ""}
+                      </span>
                     </div>
-                  )}
+                    <input
+                      type="range"
+                      min={codecFamily === "vp9" ? 2 : 5}
+                      max={codecFamily === "vp9" ? 4 : 9}
+                      value={
+                        codecFamily === "vp9"
+                          ? Math.min(4, Math.max(2, config.video.preset))
+                          : Math.min(9, Math.max(5, config.video.preset))
+                      }
+                      onChange={(e) =>
+                        onChange({
+                          ...config,
+                          video: { ...config.video, preset: Number(e.target.value) },
+                        })
+                      }
+                      className="w-full accent-violet-600"
+                    />
+                    {codecFamily !== "vp9" && (
+                      <div className="flex justify-between text-[10px] text-slate-400">
+                        <span>Mais lento / Maior compressão</span>
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                          Equilibrado
+                        </span>
+                        <span>Mais rápido</span>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 

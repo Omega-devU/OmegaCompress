@@ -2,6 +2,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
+  ArrowRight,
   BarChart3,
   Film,
   FolderInput,
@@ -76,20 +77,24 @@ function parseCommandError(err: unknown): { code: string | null; message: string
 
 function defaultMediaConfig(gpuEncoders: string[]): MediaConfig {
   const av1Gpus = matchingGpuEncoders(gpuEncoders, "av1");
+  const hevcGpus = matchingGpuEncoders(gpuEncoders, "hevc");
+  const useAv1Gpu = av1Gpus.length > 0;
+  const useHevcGpu = !useAv1Gpu && hevcGpus.length > 0;
+
   return {
     mode: "basic",
     video: {
       enabled: true,
-      codecFamily: "av1",
+      codecFamily: useHevcGpu ? "hevc" : "av1",
       tier: "medium",
       scaleMode: "Original",
-      preferGpu: av1Gpus.length > 0,
-      selectedGpuEncoder: av1Gpus[0] ?? null,
+      preferGpu: useAv1Gpu || useHevcGpu,
+      selectedGpuEncoder: useAv1Gpu ? av1Gpus[0] : useHevcGpu ? hevcGpus[0] : null,
       rateMode: "crf",
-      crfValue: 36,
+      crfValue: useHevcGpu ? 28 : 36,
       vbrKbps: 2000,
       preset: 7,
-      denoise: true,
+      denoise: false,
       stripMetadata: false,
     },
     audio: {
@@ -166,7 +171,15 @@ export function App() {
   const [mediaCompletedCount, setMediaCompletedCount] = useState(0);
   const [mediaTotalCount, setMediaTotalCount] = useState(0);
   const [archivePercent, setArchivePercent] = useState(0);
+  const [stageStartedAt, setStageStartedAt] = useState<number | null>(null);
+  const [finishedDurationSeconds, setFinishedDurationSeconds] = useState<number | null>(null);
   const [execError, setExecError] = useState<string | null>(null);
+
+  // Tab navigation guard states
+  const [visitedMediaTab, setVisitedMediaTab] = useState(false);
+  const [, setVisitedOutputTab] = useState(false);
+  const batchStartedAtRef = useRef<number | null>(null);
+  const hasAutoSelectedGpuRef = useRef(false);
 
   // Modals
   const [lossyModalOpen, setLossyModalOpen] = useState(false);
@@ -213,24 +226,56 @@ export function App() {
     }
   }, [hideLossyWarning]);
 
+  // Track visited configuration tabs; reset if queue becomes empty
+  useEffect(() => {
+    if (activeTab === "media") setVisitedMediaTab(true);
+    if (activeTab === "output") setVisitedOutputTab(true);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (files.length === 0) {
+      setVisitedMediaTab(false);
+      setVisitedOutputTab(false);
+    }
+  }, [files.length]);
+
   const refreshGpu = useCallback(() => {
     setGpuLoading(true);
     detectGpu()
       .then((encoders) => {
         setGpuEncoders(encoders);
         const av1Gpus = matchingGpuEncoders(encoders, "av1");
-        setMediaConfig((prev) => ({
-          ...prev,
-          video: {
-            ...prev.video,
-            preferGpu:
-              prev.video.codecFamily === "av1"
-                ? av1Gpus.length > 0
-                : prev.video.preferGpu,
-            selectedGpuEncoder:
-              prev.video.selectedGpuEncoder ?? av1Gpus[0] ?? null,
-          },
-        }));
+        const hevcGpus = matchingGpuEncoders(encoders, "hevc");
+
+        if (!hasAutoSelectedGpuRef.current) {
+          hasAutoSelectedGpuRef.current = true;
+          setMediaConfig((prev) => {
+            if (av1Gpus.length > 0) {
+              return {
+                ...prev,
+                video: {
+                  ...prev.video,
+                  codecFamily: "av1",
+                  preferGpu: true,
+                  selectedGpuEncoder: av1Gpus[0],
+                },
+              };
+            }
+            if (hevcGpus.length > 0) {
+              return {
+                ...prev,
+                video: {
+                  ...prev.video,
+                  codecFamily: "hevc",
+                  preferGpu: true,
+                  selectedGpuEncoder: hevcGpus[0],
+                  crfValue: 28,
+                },
+              };
+            }
+            return prev;
+          });
+        }
       })
       .catch(() => {})
       .finally(() => setGpuLoading(false));
@@ -425,6 +470,8 @@ export function App() {
     setFiles([]);
     setEstimate(null);
     setEntryError(null);
+    setVisitedMediaTab(false);
+    setVisitedOutputTab(false);
   }, []);
 
   const resetForNewBatch = useCallback(() => {
@@ -440,6 +487,11 @@ export function App() {
     setMediaCompletedCount(0);
     setMediaTotalCount(0);
     setArchivePercent(0);
+    setStageStartedAt(null);
+    setFinishedDurationSeconds(null);
+    batchStartedAtRef.current = null;
+    setVisitedMediaTab(false);
+    setVisitedOutputTab(false);
     setTrashUnavailablePrompt(false);
     setActiveTab("entry");
   }, []);
@@ -486,6 +538,7 @@ export function App() {
   const runFinalizeStep = useCallback(
     async (mergedResults: OptimizedItemResult[], allowPermanentDelete: boolean) => {
       setExecStage("finalizing");
+      setStageStartedAt(Date.now());
       setArchivePercent(0);
       setExecError(null);
       const mode = buildDestinationMode(allowPermanentDelete);
@@ -502,6 +555,11 @@ export function App() {
         );
         setFinalizeResult(res);
         setTrashUnavailablePrompt(false);
+        if (batchStartedAtRef.current != null) {
+          setFinishedDurationSeconds(
+            Math.max(1, Math.floor((Date.now() - batchStartedAtRef.current) / 1000)),
+          );
+        }
         setExecStage("done");
         cleanupMediaTemps().catch(() => {});
       } catch (err) {
@@ -541,12 +599,16 @@ export function App() {
     setMediaCompletedCount(0);
     setMediaTotalCount(checkedMediaItems.length);
     setArchivePercent(0);
+    const now = Date.now();
+    batchStartedAtRef.current = now;
+    setFinishedDurationSeconds(null);
 
     let mediaOutcomeResults: OptimizedItemResult[] = [];
     let wasCancelled = false;
 
     if (checkedMediaItems.length > 0) {
       setExecStage("media");
+      setStageStartedAt(now);
       const seenCompleted = new Set<string>();
       let lastPath: string | null = null;
 
@@ -690,6 +752,15 @@ export function App() {
   const estMid = (estMin + estMax) / 2;
   const estSavedPct = estOrig > 0 ? Math.max(0, ((estOrig - estMid) / estOrig) * 100) : 0;
 
+  const overallMediaPercent = useMemo(() => {
+    if (mediaTotalCount <= 0) return 0;
+    const raw =
+      ((mediaCompletedCount + Math.min(100, Math.max(0, currentMediaPercent)) / 100) /
+        mediaTotalCount) *
+      100;
+    return Math.min(100, Math.max(0, raw));
+  }, [mediaCompletedCount, currentMediaPercent, mediaTotalCount]);
+
   const tabs: { id: AppTab; label: string; Icon: typeof FolderInput }[] = [
     { id: "entry", label: `📥 Entrada (${files.length})`, Icon: FolderInput },
     { id: "media", label: "🎛️ Mídia", Icon: Film },
@@ -811,9 +882,12 @@ export function App() {
             wantPack={wantPack}
             currentMediaPath={currentMediaPath}
             currentMediaPercent={currentMediaPercent}
+            overallMediaPercent={overallMediaPercent}
             mediaCompletedCount={mediaCompletedCount}
             mediaTotalCount={mediaTotalCount}
             archivePercent={archivePercent}
+            stageStartedAt={stageStartedAt}
+            finishedDurationSeconds={finishedDurationSeconds}
             errorMessage={execError}
             onCancel={() => cancelMediaBatch().catch(() => {})}
             onOpenArchive={(archivePath) =>
@@ -998,15 +1072,54 @@ export function App() {
                 </div>
               )}
 
-              <button
-                type="button"
-                disabled={files.length === 0 || probing || isRunning || hasPasswordError}
-                onClick={handleRequestStart}
-                className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm sm:text-base font-bold shadow-md transition cursor-pointer shrink-0"
-              >
-                <Play className="w-4 h-4 fill-current" />
-                Iniciar Processamento
-              </button>
+              {activeTab === "entry" && (
+                <button
+                  type="button"
+                  disabled={files.length === 0 || probing || isRunning}
+                  onClick={() =>
+                    setActiveTab(checkedMediaItems.length > 0 ? "media" : "output")
+                  }
+                  className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm sm:text-base font-bold shadow-md transition cursor-pointer shrink-0"
+                >
+                  {checkedMediaItems.length > 0 ? "Configurar Mídia" : "Configurar Saída"}
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+
+              {activeTab === "media" && (
+                <button
+                  type="button"
+                  disabled={files.length === 0 || probing || isRunning}
+                  onClick={() => setActiveTab("output")}
+                  className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm sm:text-base font-bold shadow-md transition cursor-pointer shrink-0"
+                >
+                  Escolher Saída e Destino
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+
+              {activeTab === "output" &&
+                (checkedMediaItems.length > 0 && !visitedMediaTab ? (
+                  <button
+                    type="button"
+                    disabled={files.length === 0 || probing || isRunning}
+                    onClick={() => setActiveTab("media")}
+                    className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm sm:text-base font-bold shadow-md transition cursor-pointer shrink-0"
+                  >
+                    Revisar Mídia antes de Iniciar
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={files.length === 0 || probing || isRunning || hasPasswordError}
+                    onClick={handleRequestStart}
+                    className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm sm:text-base font-bold shadow-md transition cursor-pointer shrink-0"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    Iniciar Processamento
+                  </button>
+                ))}
             </div>
           </div>
         </footer>
