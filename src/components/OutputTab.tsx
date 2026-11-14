@@ -9,13 +9,12 @@ import {
   Info,
   Lock,
   Pencil,
-  Sliders,
-  Sparkles,
 } from "lucide-react";
 import { useState } from "react";
 import { resolveEffectivePackFormat } from "../api";
 import { ArchiveFormat, ArchivePackConfig, DestinationKind } from "../types";
 import { HoverTooltip } from "./HoverTooltip";
+import { ModeBadge, ModeSwitch } from "./ModeSwitch";
 
 interface OutputTabProps {
   wantPack: boolean;
@@ -457,9 +456,12 @@ export function OutputTab({
         <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-violet-500 bg-white dark:bg-zinc-900 p-5 shadow-sm space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1.5">
-              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-violet-500/15 text-violet-700 dark:text-violet-300">
-                Etapa 3 · Formato, Algoritmo e Segurança
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-violet-500/15 text-violet-700 dark:text-violet-300">
+                  Etapa 3 · Formato, Algoritmo e Segurança
+                </span>
+                <ModeBadge mode={packConfig.mode} />
+              </div>
               <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
                 Configurações do Pacote
               </h2>
@@ -472,32 +474,10 @@ export function OutputTab({
               </p>
             </div>
 
-            <div className="inline-flex rounded-xl p-1 bg-slate-100 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700">
-              <button
-                type="button"
-                onClick={() => onChangePackConfig({ ...packConfig, mode: "basic" })}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition cursor-pointer ${
-                  packConfig.mode === "basic"
-                    ? "bg-white dark:bg-zinc-900 text-violet-600 dark:text-violet-400 shadow-xs"
-                    : "text-slate-600 dark:text-zinc-400"
-                }`}
-              >
-                <Sparkles className="w-4 h-4" />
-                Modo Padrão
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangePackConfig({ ...packConfig, mode: "advanced" })}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition cursor-pointer ${
-                  packConfig.mode === "advanced"
-                    ? "bg-white dark:bg-zinc-900 text-violet-600 dark:text-violet-400 shadow-xs"
-                    : "text-slate-600 dark:text-zinc-400"
-                }`}
-              >
-                <Sliders className="w-4 h-4" />
-                Modo Avançado
-              </button>
-            </div>
+            <ModeSwitch
+              mode={packConfig.mode}
+              onChange={(mode) => onChangePackConfig({ ...packConfig, mode })}
+            />
           </div>
 
           {/* Archive file name */}

@@ -40,6 +40,7 @@ import { ArchiveBrowser } from "./components/ArchiveBrowser";
 import { EntryTab } from "./components/EntryTab";
 import { LossyWarningModal } from "./components/LossyWarningModal";
 import { MediaTab } from "./components/MediaTab";
+import { ModeSwitch } from "./components/ModeSwitch";
 import { OutputTab } from "./components/OutputTab";
 import { SettingsTab } from "./components/SettingsTab";
 import { StatusTab } from "./components/StatusTab";
@@ -48,6 +49,7 @@ import {
   ArchiveListing,
   ArchivePackConfig,
   BatchEstimate,
+  ConfigMode,
   DestinationKind,
   DestinationMode,
   FinalizeResult,
@@ -155,13 +157,35 @@ export function App() {
   const [probeProgressText, setProbeProgressText] = useState<string | null>(null);
   const [entryError, setEntryError] = useState<string | null>(null);
 
-  // Media & Output configuration
-  const [mediaConfig, setMediaConfig] = useState<MediaConfig>(() => defaultMediaConfig([]));
+  // Media & Output configuration (unified mode synchronized across all tabs)
+  const [appMode, setAppMode] = useState<ConfigMode>("basic");
+  const [rawMediaConfig, setRawMediaConfig] = useState<MediaConfig>(() =>
+    defaultMediaConfig([]),
+  );
   const [estimate, setEstimate] = useState<BatchEstimate | null>(null);
   const [estimating, setEstimating] = useState(false);
 
   const [wantPack, setWantPack] = useState(false);
-  const [packConfig, setPackConfig] = useState<ArchivePackConfig>(defaultArchiveConfig);
+  const [rawPackConfig, setRawPackConfig] = useState<ArchivePackConfig>(defaultArchiveConfig);
+
+  const mediaConfig = useMemo<MediaConfig>(
+    () => (rawMediaConfig.mode === appMode ? rawMediaConfig : { ...rawMediaConfig, mode: appMode }),
+    [rawMediaConfig, appMode],
+  );
+  const packConfig = useMemo<ArchivePackConfig>(
+    () => (rawPackConfig.mode === appMode ? rawPackConfig : { ...rawPackConfig, mode: appMode }),
+    [rawPackConfig, appMode],
+  );
+
+  const handleChangeMediaConfig = useCallback((next: MediaConfig) => {
+    setRawMediaConfig(next);
+    setAppMode(next.mode);
+  }, []);
+
+  const handleChangePackConfig = useCallback((next: ArchivePackConfig) => {
+    setRawPackConfig(next);
+    setAppMode(next.mode);
+  }, []);
   const [destinationKind, setDestinationKind] = useState<DestinationKind>("another_folder");
   const [customTargetDir, setCustomTargetDir] = useState("");
 
@@ -254,7 +278,7 @@ export function App() {
 
         if (!hasAutoSelectedGpuRef.current) {
           hasAutoSelectedGpuRef.current = true;
-          setMediaConfig((prev) => {
+          setRawMediaConfig((prev) => {
             if (av1Gpus.length > 0) {
               return {
                 ...prev,
@@ -910,48 +934,57 @@ export function App() {
               <span className="font-bold tracking-tight text-base">OmegaCompress</span>
             </div>
 
-            {isRunning && activeTab !== "status" && (
-              <button
-                type="button"
-                onClick={() => setActiveTab("status")}
-                className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 cursor-pointer animate-pulse"
-              >
-                Processando em andamento · Ver Status
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+              {isRunning && activeTab !== "status" && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("status")}
+                  className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 cursor-pointer animate-pulse"
+                >
+                  Processando em andamento · Ver Status
+                </button>
+              )}
 
-            {execStage === "done" && (
-              <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span className="font-bold text-emerald-800 dark:text-emerald-300">
-                  ✅ Processamento Concluído!
-                </span>
-                {completionSavedPct > 0.1 && (
-                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                    (-{completionSavedPct.toFixed(1)}%)
+              {execStage === "done" && (
+                <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span className="font-bold text-emerald-800 dark:text-emerald-300">
+                    ✅ Processamento Concluído!
                   </span>
-                )}
-                {completionOutputDir && (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenFolder(completionOutputDir)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition cursor-pointer"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    Abrir Pasta de Saída
-                  </button>
-                )}
-                {activeTab !== "status" && (
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("status")}
-                    className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-zinc-900/90 hover:bg-white dark:hover:bg-zinc-800 text-emerald-700 dark:text-emerald-300 font-semibold border border-emerald-500/30 transition cursor-pointer"
-                  >
-                    Ver Resultado
-                  </button>
-                )}
-              </div>
-            )}
+                  {completionSavedPct > 0.1 && (
+                    <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                      (-{completionSavedPct.toFixed(1)}%)
+                    </span>
+                  )}
+                  {completionOutputDir && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenFolder(completionOutputDir)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Abrir Pasta de Saída
+                    </button>
+                  )}
+                  {activeTab !== "status" && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("status")}
+                      className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-zinc-900/90 hover:bg-white dark:hover:bg-zinc-800 text-emerald-700 dark:text-emerald-300 font-semibold border border-emerald-500/30 transition cursor-pointer"
+                    >
+                      Ver Resultado
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <ModeSwitch
+                mode={appMode}
+                onChange={setAppMode}
+                size="sm"
+                disabled={isRunning}
+              />
+            </div>
           </div>
 
           <nav
@@ -1007,7 +1040,7 @@ export function App() {
             files={files}
             gpuEncoders={gpuEncoders}
             config={mediaConfig}
-            onChange={setMediaConfig}
+            onChange={handleChangeMediaConfig}
             onToggleFileIncluded={handleToggleMediaIncluded}
             estimate={estimate}
             estimating={estimating}
@@ -1019,7 +1052,7 @@ export function App() {
             wantPack={wantPack}
             onChangeWantPack={handleChangeWantPack}
             packConfig={packConfig}
-            onChangePackConfig={setPackConfig}
+            onChangePackConfig={handleChangePackConfig}
             destinationKind={destinationKind}
             onChangeDestinationKind={setDestinationKind}
             customTargetDir={customTargetDir}

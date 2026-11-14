@@ -42,12 +42,13 @@ export interface InputFileItem {
   included: boolean;
 }
 
+export type ConfigMode = "basic" | "advanced";
 export type QualityTier = "low" | "medium" | "high";
 export type VideoCodecFamily = "av1" | "hevc" | "vp9";
 export type VideoRateMode = "crf" | "vbr";
 
 export interface MediaConfig {
-  mode: "basic" | "advanced";
+  mode: ConfigMode;
   video: {
     enabled: boolean;
     codecFamily: VideoCodecFamily;
@@ -129,7 +130,7 @@ export interface OptimizedItemResult {
 export type ArchiveFormat = "zst" | "7z" | "7z_lzma2" | "zip";
 
 export interface ArchivePackConfig {
-  mode: "basic" | "advanced";
+  mode: ConfigMode;
   format: ArchiveFormat;
   level: number; // zst/7z: 3..19 (default 7), 7z_lzma2: 1..9 (default 5), zip: 5
   encrypt: boolean;

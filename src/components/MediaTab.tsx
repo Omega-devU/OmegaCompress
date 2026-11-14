@@ -8,7 +8,6 @@ import {
   Image as ImageIcon,
   Lightbulb,
   Music,
-  Sliders,
   Zap,
 } from "lucide-react";
 import { useState } from "react";
@@ -24,6 +23,7 @@ import {
 import { formatBytes, getBasename } from "../utils/format";
 import { EstimationBar } from "./EstimationBar";
 import { HoverTooltip } from "./HoverTooltip";
+import { ModeBadge, ModeSwitch } from "./ModeSwitch";
 
 interface MediaTabProps {
   files: InputFileItem[];
@@ -128,39 +128,21 @@ export function MediaTab({
       {/* Header & Mode Switch */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-semibold text-slate-900 dark:text-zinc-100">
-            Otimização Inteligente de Mídia
-          </h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-xl font-semibold text-slate-900 dark:text-zinc-100">
+              Otimização Inteligente de Mídia
+            </h2>
+            <ModeBadge mode={config.mode} />
+          </div>
           <p className="text-sm text-slate-500 dark:text-zinc-400">
             Ajuste formato, aceleração por GPU e nível de compressão para suas imagens, vídeos e áudios.
           </p>
         </div>
 
-        <div className="inline-flex rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-1">
-          <button
-            type="button"
-            onClick={() => onChange({ ...config, mode: "basic" })}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-              config.mode === "basic"
-                ? "bg-emerald-600 text-white"
-                : "text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"
-            }`}
-          >
-            Modo Padrão
-          </button>
-          <button
-            type="button"
-            onClick={() => onChange({ ...config, mode: "advanced" })}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-              config.mode === "advanced"
-                ? "bg-emerald-600 text-white"
-                : "text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"
-            }`}
-          >
-            <Sliders className="w-3.5 h-3.5" />
-            Modo Avançado
-          </button>
-        </div>
+        <ModeSwitch
+          mode={config.mode}
+          onChange={(mode) => onChange({ ...config, mode })}
+        />
       </div>
 
       {/* 3 Conditional Cards */}
