@@ -52,6 +52,6 @@ bash integrar-menu-linux.sh install
 
 ## Support, Contact & Credits
 
-- Created with the assistance of AI.
+- Created with the assistance of AI (Gemini and GPT).
 - Suggestions, bug reports, or partnerships: [uomega_dev@proton.me](mailto:uomega_dev@proton.me)
 - If **OmegaCompress** is useful to you, consider supporting development on **[Ko-fi](https://ko-fi.com/omega_dev)**.
