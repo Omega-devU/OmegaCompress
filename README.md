@@ -49,3 +49,7 @@ To add context menu actions to **Dolphin** (KDE), download `integrar-menu-linux.
 ```sh
 bash integrar-menu-linux.sh install
 ```
+
+## Support
+
+If **OmegaCompress** is useful to you, consider supporting development on **[Ko-fi](https://ko-fi.com/omega_dev)**.
