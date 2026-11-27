@@ -50,6 +50,7 @@ Para adicionar ações no menu de contexto do **Dolphin** (KDE), baixe `integrar
 bash integrar-menu-linux.sh install
 ```
 
-## Apoio
+## Apoio e Créditos
 
-Se o **OmegaCompress** for útil para você, considere apoiar o desenvolvimento no **[Ko-fi](https://ko-fi.com/omega_dev)**.
+- Criado com auxílio de IA.
+- Se o **OmegaCompress** for útil para você, considere apoiar o desenvolvimento no **[Ko-fi](https://ko-fi.com/omega_dev)**.
