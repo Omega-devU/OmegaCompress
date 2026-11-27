@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OmegaCompress",
-  "version": "0.1.0",
-  "identifier": "com.omegacompress.app",
+  "version": "0.6.0",
+  "identifier": "com.omegacompress.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,15 +13,17 @@
     "windows": [
       {
         "title": "OmegaCompress",
-        "width": 1220,
-        "height": 820,
-        "minWidth": 900,
-        "minHeight": 640,
-        "center": true
+        "width": 1280,
+        "height": 850,
+        "minWidth": 1080,
+        "minHeight": 700,
+        "center": true,
+        "visible": false,
+        "backgroundColor": "#1e2026"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {
@@ -34,9 +36,6 @@
       "binaries/cwebp",
       "binaries/7z"
     ],
-    "resources": {
-      "binaries/7z.dll": "7z.dll"
-    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -44,13 +43,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "windows": {
-      "nsis": {
-        "languages": ["PortugueseBR", "English"],
-        "displayLanguageSelector": false,
-        "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico"
+    "fileAssociations": [
+      {
+        "ext": ["7z", "zip", "zst", "zstd", "tzst", "rar", "tar"],
+        "name": "OmegaCompressArchive",
+        "description": "Arquivo compactado (OmegaCompress)",
+        "role": "Viewer"
       }
-    }
+    ]
   }
 }

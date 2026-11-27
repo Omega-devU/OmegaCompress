@@ -1,7 +1,10 @@
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -13,6 +16,139 @@ use crate::archive::pack::{parse_7z_progress_percent, ArchiveProgress};
 use crate::archive::{configure_no_window, resolve_7z_binary, ArchiveError};
 
 static PREVIEW_TEMP_DIRS: OnceLock<Mutex<Vec<TempDir>>> = OnceLock::new();
+static TAR_CACHE: Mutex<Option<CachedTar>> = Mutex::new(None);
+static ACTIVE_EXTRACTION: Mutex<Option<(u64, Arc<ExtractionJob>)>> = Mutex::new(None);
+
+#[derive(Default)]
+struct ExtractionJob(AtomicU8);
+
+impl ExtractionJob {
+    const CANCELLED: u8 = 1;
+    const PUBLISHING: u8 = 2;
+
+    fn check(&self) -> Result<(), ArchiveError> {
+        if self.0.load(Ordering::Acquire) == Self::CANCELLED {
+            return Err(ArchiveError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn begin_publish(&self) -> Result<(), ArchiveError> {
+        self.0.compare_exchange(0, Self::PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| ArchiveError::Cancelled)
+    }
+}
+
+#[tauri::command]
+pub fn cancel_archive_extraction(request_id: u64) -> bool {
+    let active = ACTIVE_EXTRACTION.lock().unwrap_or_else(|err| err.into_inner());
+    active.as_ref().is_some_and(|(id, job)| {
+        *id == request_id && job.0.compare_exchange(
+            0, ExtractionJob::CANCELLED, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    })
+}
+
+struct ActiveExtractionGuard;
+
+impl Drop for ActiveExtractionGuard {
+    fn drop(&mut self) {
+        *ACTIVE_EXTRACTION.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+}
+
+fn run_7z(
+    cmd: &mut Command,
+    password: Option<&str>,
+    job: &ExtractionJob,
+    mut on_stdout: impl FnMut(&[u8]),
+) -> Result<(ExitStatus, String), ArchiveError> {
+    job.check()?;
+    cmd.stdin(if password.is_some() { Stdio::piped() } else { Stdio::null() });
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()
+        .map_err(|err| ArchiveError::Execution(format!("failed to spawn 7z: {err}")))?;
+    if let (Some(secret), Some(mut stdin)) = (password, child.stdin.take()) {
+        if let Err(err) = writeln!(stdin, "{secret}") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.into());
+        }
+    }
+
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    std::thread::scope(|scope| {
+        let (sender, receiver) = sync_channel(8);
+        let reader = scope.spawn(move || {
+            let mut buf = [0_u8; 8192];
+            loop {
+                match stdout.read(&mut buf)? {
+                    0 => return Ok::<_, std::io::Error>(()),
+                    n => if sender.send(buf[..n].to_vec()).is_err() { return Ok(()); },
+                }
+            }
+        });
+        let errors = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let result = (|| -> Result<ExitStatus, ArchiveError> {
+            loop {
+                job.check()?;
+                match receiver.recv_timeout(Duration::from_millis(50)) {
+                    Ok(chunk) => on_stdout(&chunk),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            reader.join().map_err(|_| ArchiveError::Execution("7z stdout reader failed".into()))??;
+            loop {
+                job.check()?;
+                if let Some(status) = child.try_wait()? { return Ok(status); }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(receiver);
+        let errors = errors.join().map_err(|_| ArchiveError::Execution("7z stderr reader failed".into()))?;
+        Ok((result?, String::from_utf8_lossy(&errors?).into_owned()))
+    })
+}
+
+struct CachedTar {
+    archive: PathBuf,
+    length: u64,
+    modified: std::time::SystemTime,
+    data: Arc<(TempDir, PathBuf)>,
+}
+
+fn cached_tar(bin: &Path, archive: &Path, job: &ExtractionJob) -> Result<Arc<(TempDir, PathBuf)>, ArchiveError> {
+    const MAX_CACHED_TAR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    let path = archive.canonicalize()?;
+    let metadata = std::fs::metadata(&path)?;
+    let modified = metadata.modified()?;
+    let mut cache = TAR_CACHE.lock().map_err(|_| ArchiveError::Execution("TAR cache unavailable".into()))?;
+    if let Some(entry) = cache.as_ref().filter(|entry|
+        entry.archive == path && entry.length == metadata.len() && entry.modified == modified
+    ) {
+        return Ok(Arc::clone(&entry.data));
+    }
+    *cache = None;
+    let data = Arc::new(decompress_zst_to_temp_tar(bin, &path, job)?);
+    let current = std::fs::metadata(&path)?;
+    if current.len() != metadata.len() || current.modified()? != modified {
+        return Err(ArchiveError::InvalidInput("Archive changed while reading".into()));
+    }
+    if std::fs::metadata(&data.1)?.len() <= MAX_CACHED_TAR_BYTES {
+        *cache = Some(CachedTar { archive: path, length: metadata.len(), modified, data: Arc::clone(&data) });
+    }
+    Ok(data)
+}
 
 fn preview_store() -> &'static Mutex<Vec<TempDir>> {
     PREVIEW_TEMP_DIRS.get_or_init(|| Mutex::new(Vec::new()))
@@ -227,7 +363,10 @@ fn is_tar_zst(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    lower.ends_with(".tar.zst") || lower.ends_with(".tzst")
+    lower.ends_with(".tar.zst")
+        || lower.ends_with(".tar.zstd")
+        || lower.ends_with(".tzst")
+        || lower.ends_with(".tzstd")
 }
 
 fn is_plain_zst(path: &Path) -> bool {
@@ -236,12 +375,14 @@ fn is_plain_zst(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    lower.ends_with(".zst") && !is_tar_zst(path)
+    (lower.ends_with(".zst") || lower.ends_with(".zstd")) && !is_tar_zst(path)
 }
 
 fn strip_zst_suffix(filename: &str) -> String {
     let lower = filename.to_ascii_lowercase();
-    if lower.ends_with(".zst") && filename.len() > 4 {
+    if lower.ends_with(".zstd") && filename.len() > 5 {
+        filename[..filename.len() - 5].to_string()
+    } else if lower.ends_with(".zst") && filename.len() > 4 {
         filename[..filename.len() - 4].to_string()
     } else {
         filename.to_string()
@@ -263,30 +404,20 @@ fn parse_zst_uncompressed_size(stdout: &str) -> u64 {
 fn decompress_zst_to_temp_tar(
     bin: &Path,
     archive_path: &Path,
+    job: &ExtractionJob,
 ) -> Result<(TempDir, PathBuf), ArchiveError> {
     let tmp_dir = TempDir::new()?;
     let mut cmd = Command::new(bin);
     configure_no_window(&mut cmd);
     cmd.args(["x", "-y", "-sccUTF-8"])
         .arg(format!("-o{}", tmp_dir.path().to_string_lossy()))
-        .arg(archive_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let output = cmd
-        .output()
-        .map_err(|e| ArchiveError::Execution(format!("failed to spawn 7z: {e}")))?;
-
-    if !output.status.success() {
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        .arg(archive_path);
+    let mut stdout = Vec::new();
+    let (status, stderr) = run_7z(&mut cmd, None, job, |chunk| stdout.extend_from_slice(chunk))?;
+    if !status.success() {
         return Err(ArchiveError::SevenZipFailed {
-            code: output.status.code(),
-            message: combined.trim().to_string(),
+            code: status.code(),
+            message: format!("{}\n{stderr}", String::from_utf8_lossy(&stdout)).trim().to_string(),
         });
     }
 
@@ -320,6 +451,14 @@ pub fn inspect_archive_blocking(
     archive_path: &Path,
     password: Option<&str>,
 ) -> Result<ArchiveListing, ArchiveError> {
+    inspect_archive_for_job(archive_path, password, &ExtractionJob::default())
+}
+
+fn inspect_archive_for_job(
+    archive_path: &Path,
+    password: Option<&str>,
+    job: &ExtractionJob,
+) -> Result<ArchiveListing, ArchiveError> {
     if !archive_path.is_file() {
         return Err(ArchiveError::InvalidInput(format!(
             "Archive does not exist: {}",
@@ -330,10 +469,14 @@ pub fn inspect_archive_blocking(
     let bin = resolve_7z_binary()?;
 
     if is_tar_zst(archive_path) {
-        let (_tmp_dir, inner_tar) = decompress_zst_to_temp_tar(&bin, archive_path)?;
-        let mut listing = inspect_archive_blocking(&inner_tar, None)?;
+        let inner = cached_tar(&bin, archive_path, job)?;
+        let mut listing = inspect_archive_for_job(&inner.1, None, job)?;
         listing.archive_path = archive_path.to_string_lossy().into_owned();
         listing.format = Some("tar.zst".to_string());
+        for entry in &mut listing.entries {
+            entry.packed_size = None;
+        }
+        listing.is_solid = true;
         return Ok(listing);
     }
 
@@ -343,37 +486,14 @@ pub fn inspect_archive_blocking(
     let mut cmd = Command::new(&bin);
     configure_no_window(&mut cmd);
     cmd.args(["l", "-slt", "-sccUTF-8", "-y"])
-        .arg(archive_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if pw.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ArchiveError::Execution(format!("failed to spawn 7z: {e}")))?;
-
-    if let Some(secret) = pw {
-        if let Some(mut stdin) = child.stdin.take() {
-            let payload = format!("{secret}\n");
-            stdin.write_all(payload.as_bytes())?;
-            stdin.flush()?;
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| ArchiveError::Execution(format!("failed waiting on 7z: {e}")))?;
-
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let stderr_str = String::from_utf8_lossy(&output.stderr);
+        .arg(archive_path);
+    let mut stdout = Vec::new();
+    let (status, stderr) = run_7z(&mut cmd, pw, job, |chunk| stdout.extend_from_slice(chunk))?;
+    let stdout_str = String::from_utf8_lossy(&stdout);
+    let stderr_str = stderr;
     let combined = format!("{stdout_str}\n{stderr_str}");
 
-    if !output.status.success() {
+    if !status.success() {
         if is_password_failure(&combined) {
             if pw.is_none() {
                 return Ok(ArchiveListing {
@@ -387,7 +507,7 @@ pub fn inspect_archive_blocking(
             return Err(ArchiveError::WrongPassword);
         }
         return Err(ArchiveError::SevenZipFailed {
-            code: output.status.code(),
+            code: status.code(),
             message: combined.trim().to_string(),
         });
     }
@@ -445,7 +565,28 @@ pub fn extract_archive_blocking<F>(
 where
     F: FnMut(u8) + Send,
 {
-    extract_archive_inner(archive_path, dest_dir, selected_entries, password, &mut on_progress)
+    extract_archive_inner(
+        archive_path, dest_dir, selected_entries, password,
+        ExtractConflictPolicy::KeepBoth, &ExtractionJob::default(), &mut on_progress,
+    ).map(|_| ())
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractConflictPolicy {
+    KeepBoth,
+    Skip,
+    Replace,
+}
+
+impl ExtractConflictPolicy {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::KeepBoth => "-aou",
+            Self::Skip => "-aos",
+            Self::Replace => "-aoa",
+        }
+    }
 }
 
 fn extract_archive_inner(
@@ -453,8 +594,10 @@ fn extract_archive_inner(
     dest_dir: &Path,
     selected_entries: Option<&[String]>,
     password: Option<&str>,
+    conflict_policy: ExtractConflictPolicy,
+    job: &ExtractionJob,
     on_progress: &mut dyn FnMut(u8),
-) -> Result<(), ArchiveError> {
+) -> Result<Vec<String>, ArchiveError> {
     if !archive_path.is_file() {
         return Err(ArchiveError::InvalidInput(format!(
             "Archive does not exist: {}",
@@ -479,12 +622,14 @@ fn extract_archive_inner(
 
     if is_tar_zst(archive_path) {
         on_progress(15);
-        let (_tmp_dir, inner_tar) = decompress_zst_to_temp_tar(&bin, archive_path)?;
+        let inner = cached_tar(&bin, archive_path, job)?;
         return extract_archive_inner(
-            &inner_tar,
+            &inner.1,
             dest_dir,
             selected_entries,
             None,
+            conflict_policy,
+            job,
             &mut |pct| on_progress(25 + ((u16::from(pct) * 3) / 4) as u8),
         );
     }
@@ -495,7 +640,7 @@ fn extract_archive_inner(
 
     let mut cmd = Command::new(&bin);
     configure_no_window(&mut cmd);
-    cmd.args(["x", "-y", "-sccUTF-8", "-bsp1"])
+    cmd.args(["x", "-y", conflict_policy.flag(), "-sccUTF-8", "-bsp1", "-bb1", "-spd"])
         .arg(format!("-o{}", dest_dir.to_string_lossy()))
         .arg(archive_path);
 
@@ -509,65 +654,43 @@ fn extract_archive_inner(
         listfile_guard = Some(temp_path);
     }
 
-    if pw.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ArchiveError::Execution(format!("failed to spawn 7z: {e}")))?;
-
-    if let Some(secret) = pw {
-        if let Some(mut stdin) = child.stdin.take() {
-            let payload = format!("{secret}\n");
-            stdin.write_all(payload.as_bytes())?;
-            stdin.flush()?;
-        }
-    }
-
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
-
-    let mut last_percent: Option<u8> = None;
+    let mut last_percent = None;
     let mut stdout_tail = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = out.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let text = String::from_utf8_lossy(&buf[..n]);
-            if let Some(pct) = parse_7z_progress_percent(&text) {
-                if last_percent != Some(pct) {
-                    last_percent = Some(pct);
-                    on_progress(pct);
+    let mut pending = Vec::new();
+    let mut written = Vec::new();
+    let is_delimiter = |byte: &u8| matches!(byte, b'\r' | b'\n' | b'\x08');
+    let result = run_7z(&mut cmd, pw, job, |chunk| {
+        let text = String::from_utf8_lossy(chunk);
+        pending.extend_from_slice(chunk);
+        if let Some(end) = pending.iter().rposition(is_delimiter) {
+            for line in pending[..=end].split(is_delimiter) {
+                let line = String::from_utf8_lossy(line);
+                if let Some(path) = line.strip_prefix("- ") {
+                    written.push(normalize_archive_path(path));
+                }
+                if let Some(pct) = parse_7z_progress_percent(&line) {
+                    if last_percent != Some(pct) {
+                        last_percent = Some(pct);
+                        on_progress(pct);
+                    }
                 }
             }
-            if stdout_tail.len() > 8192 {
-                let drain = stdout_tail.len() - 4096;
-                stdout_tail.drain(..drain);
-            }
-            stdout_tail.push_str(&text);
+            pending.drain(..=end);
         }
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| ArchiveError::Execution(format!("failed waiting on 7z: {e}")))?;
+        if stdout_tail.len() > 8192 {
+            let mut drain = stdout_tail.len() - 4096;
+            while !stdout_tail.is_char_boundary(drain) {
+                drain += 1;
+            }
+            stdout_tail.drain(..drain);
+        }
+        stdout_tail.push_str(&text);
+    });
     drop(listfile_guard);
-
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let (status, stderr_text) = result?;
+    if let Some(path) = String::from_utf8_lossy(&pending).strip_prefix("- ") {
+        written.push(normalize_archive_path(path));
+    }
     let combined = format!("{stdout_tail}\n{stderr_text}");
 
     if !status.success() {
@@ -588,7 +711,7 @@ fn extract_archive_inner(
         on_progress(100);
     }
 
-    Ok(())
+    Ok(written)
 }
 
 /// Inspects a `.7z` or `.zip` archive header without extracting files to disk.
@@ -606,32 +729,177 @@ pub async fn inspect_archive(
 }
 
 /// Extracts all entries (into `<stem>` / `<stem> (2)` when `target_dir` is `None`) or selected entries.
-/// Returns the resolved extraction directory path.
+#[derive(Serialize)]
+pub struct ExtractionResult {
+    directory: String,
+    extracted: usize,
+    skipped: usize,
+    renamed: usize,
+}
+
+fn validate_extraction_listing(listing: &ArchiveListing) -> Result<(), ArchiveError> {
+    for entry in &listing.entries {
+        validate_safe_entry_path(&entry.path)?;
+    }
+    Ok(())
+}
+
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn collect_staged_entries(
+    source: &Path,
+    destination: &Path,
+    entries: &mut Vec<(PathBuf, PathBuf, bool)>,
+    job: &ExtractionJob,
+) -> Result<(), ArchiveError> {
+    job.check()?;
+    for item in std::fs::read_dir(source)? {
+        job.check()?;
+        let item = item?;
+        let src = item.path();
+        let dst = destination.join(item.file_name());
+        let metadata = std::fs::symlink_metadata(&src)?;
+        if is_link(&metadata) || (!metadata.is_file() && !metadata.is_dir()) {
+            return Err(ArchiveError::InvalidInput(format!(
+                "Unsupported link or special file in archive: {}", item.file_name().to_string_lossy()
+            )));
+        }
+        if metadata.is_dir() {
+            if let Ok(existing) = std::fs::symlink_metadata(&dst) {
+                if !existing.is_dir() || is_link(&existing) {
+                    return Err(ArchiveError::InvalidInput(format!(
+                        "Cannot extract a directory over: {}", dst.display()
+                    )));
+                }
+            }
+            entries.push((src.clone(), dst.clone(), true));
+            collect_staged_entries(&src, &dst, entries, job)?;
+        } else {
+            entries.push((src, dst, false));
+        }
+    }
+    Ok(())
+}
+
+fn publish_extraction(
+    entries: Vec<(PathBuf, PathBuf, bool)>,
+    policy: ExtractConflictPolicy,
+    result: &mut ExtractionResult,
+) -> Result<(), ArchiveError> {
+    for (source, destination, is_dir) in entries {
+        if is_dir {
+            std::fs::create_dir_all(destination)?;
+            continue;
+        }
+        if matches!(policy, ExtractConflictPolicy::Replace) {
+            std::fs::rename(source, destination)?;
+        } else {
+            let mut temporary = TempPath::try_from_path(source)?;
+            let mut candidate = destination.clone();
+            let mut suffix = 2;
+            let published = loop {
+                match temporary.persist_noclobber(&candidate) {
+                    Ok(()) => {
+                        if candidate != destination { result.renamed += 1; }
+                        break true;
+                    }
+                    Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        temporary = err.path;
+                        if matches!(policy, ExtractConflictPolicy::Skip) {
+                            result.skipped += 1;
+                            break false;
+                        }
+                        let stem = destination.file_stem().unwrap_or_default().to_string_lossy();
+                        let mut name = format!("{stem} ({suffix})");
+                        if let Some(extension) = destination.extension() {
+                            name.push('.');
+                            name.push_str(&extension.to_string_lossy());
+                        }
+                        candidate.set_file_name(name);
+                        suffix += 1;
+                    }
+                    Err(err) => return Err(err.error.into()),
+                }
+            };
+            if !published { continue; }
+        }
+        result.extracted += 1;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn extract_archive(
     app: tauri::AppHandle,
+    request_id: u64,
     path: String,
     target_dir: Option<String>,
     selected_entries: Option<Vec<String>>,
     password: Option<String>,
-) -> Result<String, ArchiveError> {
+    conflict_policy: Option<ExtractConflictPolicy>,
+) -> Result<ExtractionResult, ArchiveError> {
+    let job = Arc::new(ExtractionJob::default());
+    {
+        let mut active = ACTIVE_EXTRACTION.lock().unwrap_or_else(|err| err.into_inner());
+        if active.is_some() {
+            return Err(ArchiveError::Execution("An extraction is already running".into()));
+        }
+        *active = Some((request_id, job.clone()));
+    }
+    let _taskbar_guard = crate::TaskbarProgressGuard::new(&app, "viewer");
     let app_handle = app.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = ActiveExtractionGuard;
         let archive_path = PathBuf::from(&path);
         let dest = match target_dir {
             Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
             _ => unique_extract_dir(&archive_path),
         };
-        extract_archive_blocking(
-            &archive_path,
-            &dest,
-            selected_entries.as_deref(),
-            password.as_deref(),
-            |percent| {
-                let _ = app_handle.emit("archive-progress", ArchiveProgress { percent });
-            },
+        let policy = conflict_policy.unwrap_or(ExtractConflictPolicy::KeepBoth);
+        let listing = inspect_archive_for_job(&archive_path, password.as_deref(), &job)?;
+        if listing.requires_password {
+            return Err(ArchiveError::PasswordRequired);
+        }
+        validate_extraction_listing(&listing)?;
+        let parent = if dest.is_dir() { &dest } else {
+            dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+        };
+        let staged = tempfile::Builder::new().prefix(".omega-extract-").tempdir_in(parent)?;
+        let report = |percent| {
+            let _ = app_handle.emit_to("viewer", "archive-progress", ArchiveProgress { percent });
+            crate::update_taskbar_progress(&app_handle, "viewer", Some(f64::from(percent)));
+        };
+        extract_archive_inner(
+            &archive_path, staged.path(), selected_entries.as_deref(),
+            password.as_deref(), ExtractConflictPolicy::KeepBoth, &job,
+            &mut |percent| report(percent.min(98)),
         )?;
-        Ok(dest.to_string_lossy().into_owned())
+        let mut entries = Vec::new();
+        collect_staged_entries(staged.path(), &dest, &mut entries, &job)?;
+        job.begin_publish()?;
+        report(99);
+        std::fs::create_dir_all(&dest)?;
+        let mut result = ExtractionResult {
+            directory: dest.to_string_lossy().into_owned(), extracted: 0, skipped: 0, renamed: 0,
+        };
+        if let Err(err) = publish_extraction(entries, policy, &mut result) {
+            return Err(ArchiveError::Execution(format!(
+                "Extraction stopped after saving {} file(s) in {}: {err}", result.extracted, result.directory
+            )));
+        }
+        report(100);
+        Ok(result)
     })
     .await
     .map_err(|e| ArchiveError::Execution(format!("extract task panicked: {e}")))?
@@ -704,6 +972,9 @@ pub fn cleanup_preview_temp_sync() {
     if let Ok(mut guard) = preview_store().lock() {
         guard.clear();
     }
+    if let Ok(mut cache) = TAR_CACHE.lock() {
+        *cache = None;
+    }
 }
 
 /// Tauri command to clear volatile preview temporary files when closing the archive browser or app.
@@ -717,6 +988,47 @@ pub async fn cleanup_preview_temp() -> Result<(), ArchiveError> {
 mod tests {
     use super::*;
     use crate::archive::pack::{execute_7z_pack, ArchiveFormat, PackOptions};
+
+    #[test]
+    fn cancelled_extraction_does_not_publish_and_collision_policies_preserve_existing_files() {
+        let directory = TempDir::new().unwrap();
+        let destination = directory.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let existing = destination.join("arquivo.txt");
+        std::fs::write(&existing, "original").unwrap();
+
+        let cancelled = ExtractionJob::default();
+        cancelled.0.store(ExtractionJob::CANCELLED, Ordering::Release);
+        assert!(matches!(cancelled.begin_publish(), Err(ArchiveError::Cancelled)));
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
+
+        for (policy, extracted, skipped, renamed) in [
+            (ExtractConflictPolicy::Skip, 0, 1, 0),
+            (ExtractConflictPolicy::KeepBoth, 1, 0, 1),
+            (ExtractConflictPolicy::Replace, 1, 0, 0),
+        ] {
+            let staged = TempDir::new_in(directory.path()).unwrap();
+            std::fs::write(staged.path().join("arquivo.txt"), "extraído").unwrap();
+            let mut entries = Vec::new();
+            let job = ExtractionJob::default();
+            collect_staged_entries(staged.path(), &destination, &mut entries, &job).unwrap();
+            job.begin_publish().unwrap();
+            let mut result = ExtractionResult {
+                directory: destination.to_string_lossy().into_owned(),
+                extracted: 0,
+                skipped: 0,
+                renamed: 0,
+            };
+            publish_extraction(entries, policy, &mut result).unwrap();
+            assert_eq!((result.extracted, result.skipped, result.renamed), (extracted, skipped, renamed));
+            if matches!(policy, ExtractConflictPolicy::Replace) {
+                assert_eq!(std::fs::read_to_string(&existing).unwrap(), "extraído");
+            } else {
+                assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(destination.join("arquivo (2).txt")).unwrap(), "extraído");
+    }
 
     #[test]
     fn parses_7z_slt_with_solid_empty_packed_sizes_and_encrypted_entries() {
@@ -799,6 +1111,7 @@ Method = ZSTD:v1.5,l7 7zAES:19
                 level: Some(3),
                 password: Some("Pw!123".into()),
                 archive_name: None,
+                threads: None,
             },
             |_| {},
         )
@@ -823,6 +1136,31 @@ Method = ZSTD:v1.5,l7 7zAES:19
             std::fs::read_to_string(out_sel.join("pasta").join("beta.txt")).unwrap(),
             "beta body"
         );
+
+        // Exercise all three collision policies against real staged files.
+        let original = out_sel.join("pasta").join("beta.txt");
+        std::fs::write(&original, "existing").unwrap();
+        let extract_selected = |policy| {
+            extract_archive_inner(
+                &archive, &out_sel, Some(&selected), Some("Pw!123"), policy, &ExtractionJob::default(), &mut |_| {},
+            )
+            .unwrap()
+        };
+        assert!(extract_selected(ExtractConflictPolicy::Skip).is_empty());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "existing");
+        assert_eq!(std::fs::read_dir(original.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(extract_selected(ExtractConflictPolicy::KeepBoth), ["pasta/beta.txt"]);
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "existing");
+        let renamed = std::fs::read_dir(original.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| *path != original)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(renamed).unwrap(), "beta body");
+        assert_eq!(extract_selected(ExtractConflictPolicy::Replace), ["pasta/beta.txt"]);
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "beta body");
+
+        crate::archive::pack::verify_archive(&archive, Some("Pw!123"), |_| {}).unwrap();
 
         // Full extraction into unique_extract_dir ("bundle" then "bundle (2)")
         let dest1 = unique_extract_dir(&archive);

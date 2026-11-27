@@ -1,5 +1,8 @@
-import { Coffee, Cpu, HardDrive, Package, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { PUBLIC_EDITION } from "../utils/edition";
+import { useState } from "react";
+import { Coffee, Cpu, HardDrive, Mail, MessageSquarePlus, Package, RefreshCw, ShieldCheck, Zap } from "lucide-react";
 import { openExternalUrl } from "../api";
+import { useI18n } from "../i18n";
 
 interface AboutTabProps {
   gpuEncoders: string[];
@@ -13,6 +16,8 @@ function formatEncoderLabel(enc: string): string {
       return "NVIDIA NVENC (AV1)";
     case "av1_qsv":
       return "Intel Quick Sync (AV1)";
+    case "av1_vaapi":
+      return "VA-API (AV1)";
     case "av1_amf":
       return "AMD AMF (AV1)";
     case "hevc_nvenc":
@@ -27,61 +32,90 @@ function formatEncoderLabel(enc: string): string {
 }
 
 export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProps) {
+  const { tr } = useI18n();
+  const [feedback, setFeedback] = useState("");
+  const [copyStatus, setCopyStatus] = useState("");
+  const feedbackTemplate = tr(
+    "Feedback sobre o OmegaCompress\n\nO que aconteceu ou o que você sugere?\n\nPassos ou exemplo (opcional):\n",
+    "OmegaCompress feedback\n\nWhat happened or what would you suggest?\n\nSteps or example (optional):\n",
+  );
+
+  async function copyFeedback() {
+    const text = feedback.trim() || feedbackTemplate;
+    setFeedback(text);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStatus(tr("Texto copiado.", "Text copied."));
+    } catch {
+      setCopyStatus(tr("Selecione o texto e copie com Ctrl+C.", "Select the text and copy it with Ctrl+C."));
+    }
+  }
   const av1Encoders = gpuEncoders.filter((e) => e.startsWith("av1_"));
   const hevcEncoders = gpuEncoders.filter((e) => e.startsWith("hevc_"));
 
   return (
     <div className="space-y-5 max-w-3xl mx-auto">
       {/* App Summary */}
-      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4">
+      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-6 space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
             <h2 className="text-2xl font-extrabold text-slate-900 dark:text-zinc-100">
               OmegaCompress
             </h2>
             <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Otimizador de mídias e empacotador inteligente 100% local e offline.
+              {tr(
+                "Otimizador de mídias e empacotador inteligente 100% local e offline.",
+                "100% local and offline smart media optimizer and file archiver.",
+              )}
             </p>
           </div>
           <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-            Versão 0.1.0 Desktop
+            {tr("Versão 0.6.0 Desktop", "Version 0.6.0 Desktop")}
           </span>
         </div>
 
         <div className="flex items-start gap-2.5 rounded-xl bg-emerald-500/8 border border-emerald-500/20 p-3.5 text-sm text-slate-700 dark:text-zinc-300">
           <ShieldCheck className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
           <span>
-            Todos os arquivos são processados exclusivamente no seu computador. Nenhuma mídia ou documento é enviado para a internet.
+            {tr(
+              "Todos os arquivos são processados exclusivamente no seu computador. Nenhuma mídia ou documento é enviado para a internet.",
+              "All files are processed exclusively on your computer. No media or documents are ever uploaded to the internet.",
+            )}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3">
           <div className="space-y-0.5">
             <div className="text-sm font-bold text-slate-900 dark:text-zinc-100">
-              Gostou do OmegaCompress?
+              {tr("Gostou do OmegaCompress?", "Enjoying OmegaCompress?")}
             </div>
             <p className="text-xs text-slate-600 dark:text-zinc-400">
-              Ajude a manter o desenvolvimento gratuito e sem anúncios pagando um café no Ko-fi.
+              {tr(
+                "Apoio ao desenvolvimento pelo Ko-fi.",
+                "Support development through Ko-fi.",
+              )}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => openExternalUrl("https://ko-fi.com/omegacompress").catch(() => {})}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-bold shadow-xs cursor-pointer shrink-0"
-          >
-            <Coffee className="w-4 h-4" />
-            ☕ Apoiar o OmegaCompress no Ko-fi
-          </button>
+          <span className="inline-flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/12 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+            <Coffee className="size-4" aria-hidden="true" />
+            {tr("Ko-fi · Em breve", "Ko-fi · Coming soon")}
+          </span>
         </div>
       </section>
 
+      {PUBLIC_EDITION && (
+        <p className="rounded-xl border border-emerald-500/20 bg-emerald-500/8 p-4 text-sm">
+          {tr("Edição pública · AV1 por GPU quando disponível e VP9 por CPU. Arquivos HEIC, HEIF e vídeo HEVC podem ser copiados ou empacotados como arquivos comuns.",
+              "Public edition · GPU AV1 when available and CPU VP9. HEIC, HEIF and HEVC video files can be copied or archived as regular files.")}
+        </p>
+      )}
       {/* Hardware / GPU Detection */}
-      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4">
+      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-6 space-y-4">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5">
             <Zap className="w-5 h-5 text-amber-500" />
             <h3 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
-              Aceleração por Hardware Detectada
+              {tr("Aceleração por Hardware Detectada", "Detected Hardware Acceleration")}
             </h3>
           </div>
 
@@ -92,14 +126,14 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${gpuLoading ? "animate-spin" : ""}`} />
-            Reverificar Hardware
+            {tr("Reverificar Hardware", "Re-scan Hardware")}
           </button>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/50 p-4 space-y-2">
             <div className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
-              AV1 por GPU
+              {tr("AV1 por GPU", "GPU AV1")}
             </div>
             {av1Encoders.length > 0 ? (
               <ul className="space-y-1 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
@@ -110,14 +144,15 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
             ) : (
               <p className="text-sm text-slate-600 dark:text-zinc-400 flex items-center gap-2">
                 <Cpu className="w-4 h-4 shrink-0" />
-                Sem encoder AV1 por GPU (usará CPU)
+                {tr("Sem encoder AV1 por GPU (usará CPU)", "No GPU AV1 encoder (will use CPU)")}
               </p>
             )}
           </div>
 
+          {!PUBLIC_EDITION && (
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/50 p-4 space-y-2">
             <div className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
-              H.265 / HEVC por GPU
+              {tr("H.265 / HEVC por GPU", "GPU H.265 / HEVC")}
             </div>
             {hevcEncoders.length > 0 ? (
               <ul className="space-y-1 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
@@ -128,39 +163,55 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
             ) : (
               <p className="text-sm text-slate-600 dark:text-zinc-400 flex items-center gap-2">
                 <Cpu className="w-4 h-4 shrink-0" />
-                Sem encoder H.265 por GPU (usará CPU)
+                {tr("Sem encoder H.265 por GPU (usará CPU)", "No GPU H.265 encoder (will use CPU)")}
               </p>
             )}
           </div>
+          )}
         </div>
       </section>
 
       {/* Bundled Engines */}
-      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4">
+      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-6 space-y-4">
         <div className="flex items-center gap-2.5">
           <Package className="w-5 h-5 text-emerald-500" />
           <h3 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
-            Motores Integrados
+            {tr("Motores Integrados", "Bundled Engines")}
           </h3>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
           {[
             {
-              name: "Motor de Vídeo e Áudio (FFmpeg + SVT-AV1 / x265 / Opus)",
-              desc: "Conversão e redução adaptativa para MP4, MKV, WebM, áudio e detecção de GPU.",
+              name: tr(
+                "Motor de Vídeo e Áudio (FFmpeg + SVT-AV1 / x265 / Opus)",
+                "Video & Audio Engine (FFmpeg + SVT-AV1 / x265 / Opus)",
+              ),
+              desc: tr(
+                "Conversão e redução adaptativa para MP4, MKV, WebM, áudio e detecção de GPU.",
+                "Adaptive conversion and size reduction for MP4, MKV, WebM, audio, and GPU detection.",
+              ),
             },
             {
-              name: "Motor de Imagens AVIF (libavif)",
-              desc: "Compressão moderna de fotos com suporte a transparência e alta fidelidade.",
+              name: tr("Motor de Imagens AVIF (libavif)", "AVIF Image Engine (libavif)"),
+              desc: tr(
+                "Compressão moderna de fotos com suporte a transparência e alta fidelidade.",
+                "Modern photo compression with transparency support and high fidelity.",
+              ),
             },
             {
-              name: "Motor de Imagens WebP (libwebp)",
-              desc: "Alternativa rápida e amplamente compatível para imagens na web.",
+              name: tr("Motor de Imagens WebP (libwebp)", "WebP Image Engine (libwebp)"),
+              desc: tr(
+                "Alternativa rápida e amplamente compatível para imagens na web.",
+                "Fast and widely compatible alternative for web images.",
+              ),
             },
             {
-              name: "Empacotador (7-Zip Zstandard)",
-              desc: "Criação e extração de pacotes .zst, .tar.zst, .7z (Zstd/LZMA2) e .zip.",
+              name: tr("Empacotador (7-Zip Zstandard)", "Archiver (7-Zip Zstandard)"),
+              desc: tr(
+                "Criação e extração de pacotes .zst, .tar.zst, .7z (Zstd/LZMA2) e .zip.",
+                "Creation and extraction of .zst, .tar.zst, .7z (Zstd/LZMA2), and .zip archives.",
+              ),
             },
           ].map((tool) => (
             <div
@@ -174,6 +225,61 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
               <p className="text-xs text-slate-600 dark:text-zinc-400">{tool.desc}</p>
             </div>
           ))}
+        </div>
+      </section>
+
+      <section className="space-y-3 rounded-2xl border border-slate-200 bg-paper p-6 dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2.5 text-lg font-bold">
+            <MessageSquarePlus className="h-5 w-5 text-emerald-500" />
+            {tr("Feedback e Sugestões de Melhorias", "Feedback & Improvement Suggestions")}
+          </h3>
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+            <Mail className="h-3.5 w-3.5" />
+            uomega_dev@proton.me
+          </span>
+        </div>
+        <p className="text-xs text-slate-600 dark:text-zinc-400">
+          {tr(
+            "Tem alguma sugestão, encontrou um bug ou quer pedir um recurso? Escreva abaixo e envie diretamente para uomega_dev@proton.me.",
+            "Have a suggestion, found a bug, or want to request a feature? Write below and send it directly to uomega_dev@proton.me.",
+          )}
+        </p>
+        <textarea rows={5} value={feedback}
+          onChange={(event) => {
+            setFeedback(event.target.value);
+            setCopyStatus("");
+          }}
+          aria-label={tr("Texto do feedback", "Feedback text")}
+          placeholder={tr("Escreva sua sugestão ou copie um modelo.", "Write your suggestion or copy a template.")}
+          className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span role="status" className="text-xs text-slate-600 dark:text-zinc-400">{copyStatus}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const bodyText = feedback.trim() || feedbackTemplate;
+                const subject = encodeURIComponent(
+                  tr("Sugestão / Feedback - OmegaCompress", "Suggestion / Feedback - OmegaCompress"),
+                );
+                const body = encodeURIComponent(bodyText);
+                void openExternalUrl(`mailto:uomega_dev@proton.me?subject=${subject}&body=${body}`);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-sm font-semibold text-white cursor-pointer"
+            >
+              <Mail className="h-4 w-4" />
+              {tr("Enviar e-mail para uomega_dev@proton.me", "Send email to uomega_dev@proton.me")}
+            </button>
+            <button
+              type="button"
+              onClick={copyFeedback}
+              className="rounded-xl border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 px-3.5 py-2 text-sm font-semibold text-slate-700 dark:text-zinc-200 cursor-pointer"
+            >
+              {feedback.trim() ? tr("Copiar feedback", "Copy feedback") : tr("Copiar modelo de feedback", "Copy feedback template")}
+            </button>
+          </div>
         </div>
       </section>
     </div>

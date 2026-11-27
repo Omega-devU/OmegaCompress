@@ -1,0 +1,35 @@
+id: com.omegacompress.desktop
+runtime: org.gnome.Platform
+runtime-version: "50"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.node22
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: omegacompress
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --socket=pulseaudio
+  # The built-in browser and batch output work on folders as well as individual files.
+  - --filesystem=home
+  - --filesystem=/mnt
+  - --filesystem=/media
+  - --filesystem=/run/media
+  - --own-name=com.omegacompress.desktop.SingleInstance
+build-options:
+  append-path: /usr/lib/sdk/node22/bin:/usr/lib/sdk/rust-stable/bin
+modules:
+  - name: omegacompress
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+      env:
+        CARGO_BUILD_JOBS: "4"
+    sources:
+      - type: dir
+        path: source
+    build-commands:
+      - bash flatpak/build-module.sh

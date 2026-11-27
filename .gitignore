@@ -36,3 +36,11 @@ dist-ssr
 
 /*.lnk
 /OmegaCompress_*-setup.exe
+/OmegaCompress_*.flatpak
+/github/
+/Test/
+/AGENTS.md
+/GEMINI.md
+/docs/alteracoes_codex.md
+/docs/alteracoes_gemini.md
+/scripts/watch-gemini-done.ps1

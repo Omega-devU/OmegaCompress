@@ -1,95 +1,142 @@
+import { defaultPackLevel } from "../utils/media";
+import { type OutputPlanSummary, usesCustomOutput } from "../utils/output";
+import { PasswordInput } from "./PasswordInput";
+import { PerFileOutputEditorModal } from "./PerFileOutputEditorModal";
+import { ResetButton } from "./ResetButton";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
+  Cpu,
   Files,
   Flame,
   FolderOpen,
   HelpCircle,
   Info,
   Lock,
+  Minus,
   Pencil,
+  Plus,
+  SlidersHorizontal,
 } from "lucide-react";
 import { useState } from "react";
 import { resolveEffectivePackFormat } from "../api";
-import { ArchiveFormat, ArchivePackConfig, DestinationKind } from "../types";
+import { useI18n } from "../i18n";
+import {
+  ArchiveFormat,
+  ArchivePackConfig,
+  DestinationKind,
+  InputFileItem,
+  MediaConfig,
+  OutputAdvancedConfig,
+} from "../types";
+import {
+  clampAdvancedThreads,
+  evaluateThreadZone,
+  getThreadThresholds,
+} from "../utils/threads";
 import { HoverTooltip } from "./HoverTooltip";
-import { ModeBadge, ModeSwitch } from "./ModeSwitch";
+import { ModeBadge } from "./ModeSwitch";
 
 interface OutputTabProps {
+  files: InputFileItem[];
+  mediaConfig: MediaConfig;
   wantPack: boolean;
   onChangeWantPack: (wantPack: boolean) => void;
   packConfig: ArchivePackConfig;
   onChangePackConfig: (next: ArchivePackConfig) => void;
+  onResetPack?: () => void;
+  outputAdvancedConfig: OutputAdvancedConfig;
+  onChangeOutputAdvancedConfig: (next: OutputAdvancedConfig) => void;
+  outputPlan: OutputPlanSummary;
+  archivePreview?: string;
+  archiveNameInvalid: boolean;
+  archiveSuffixMayChange: boolean;
+  systemThreads: number;
   destinationKind: DestinationKind;
+  canDeleteAfterEach: boolean;
+  canUseProgressivePack: boolean;
+  deleteAfterEach: boolean;
+  onChangeDeleteAfterEach: (value: boolean) => void;
   onChangeDestinationKind: (kind: DestinationKind) => void;
   customTargetDir: string;
   resolvedDefaultDir: string;
   onChangeCustomTargetDir: (dir: string) => void;
   itemCount: number;
   documentCount: number;
+  disabled?: boolean;
+  error?: string | null;
+  onGoToStatus?: () => void;
 }
 
 interface ZstdInfo {
   label: string;
-  speed: string;
   description: string;
   colorClass: string;
 }
 
-function getZstdInfo(level: number): ZstdInfo {
+function getZstdInfo(level: number, isEn: boolean): ZstdInfo {
   if (level <= 3) {
     return {
-      label: `Nível ${level} — Ultra-rápido`,
-      speed: "~350–500 MB/s",
-      description: "Útil para volumes gigantes com pouca compressão extra.",
+      label: isEn ? `Level ${level} — Ultra-fast` : `Nível ${level} — Ultra-rápido`,
+      description: isEn
+        ? "Useful for huge volumes with light extra compression."
+        : "Útil para volumes gigantes com pouca compressão extra.",
       colorClass: "text-sky-600 dark:text-sky-400",
     };
   }
   if (level <= 6) {
     return {
-      label: `Nível ${level} — Ideal Rápido`,
-      speed: "~200–300 MB/s",
-      description: "Faixa ideal rápida para grandes quantidades de dados.",
+      label: isEn ? `Level ${level} — Ideal Fast` : `Nível ${level} — Ideal Rápido`,
+      description: isEn
+        ? "Fast ideal range for large amounts of data."
+        : "Faixa ideal rápida para grandes quantidades de dados.",
       colorClass: "text-emerald-600 dark:text-emerald-400",
     };
   }
   if (level === 7) {
     return {
-      label: "Nível 7 — Ideal Padrão",
-      speed: "~150–190 MB/s",
-      description: "Ideal padrão · melhor custo-benefício entre tamanho e velocidade.",
+      label: isEn ? "Level 7 — Ideal Balanced" : "Nível 7 — Ideal Padrão",
+      description: isEn
+        ? "Default ideal · best balance between size and speed."
+        : "Ideal padrão · melhor custo-benefício entre tamanho e velocidade.",
       colorClass: "text-emerald-600 dark:text-emerald-400",
     };
   }
   if (level <= 9) {
     return {
-      label: `Nível ${level} — Ideal Compacto`,
-      speed: "~90–140 MB/s",
-      description: "Faixa ideal compacta · menor tamanho sem lentidão extrema.",
+      label: isEn ? `Level ${level} — Ideal Compact` : `Nível ${level} — Ideal Compacto`,
+      description: isEn
+        ? "Compact ideal range · smaller size without extreme slowdowns."
+        : "Faixa ideal compacta · menor tamanho sem lentidão extrema.",
       colorClass: "text-emerald-600 dark:text-emerald-400",
     };
   }
   if (level <= 11) {
     return {
-      label: `Nível ${level} — Lento`,
-      speed: "~40–75 MB/s",
-      description: "Metade da velocidade com ganho pequeno de compressão.",
+      label: isEn ? `Level ${level} — Slow` : `Nível ${level} — Lento`,
+      description: isEn
+        ? "Slower, with a small compression gain."
+        : "Mais lento, com ganho pequeno de compressão.",
       colorClass: "text-amber-600 dark:text-amber-400",
     };
   }
   return {
-    label: `Nível ${level} — Muito lento`,
-    speed: "~3–25 MB/s",
-    description: "Muito lento com ganho diminuto em relação ao nível 9.",
+    label: isEn ? `Level ${level} — Very slow` : `Nível ${level} — Muito lento`,
+    description: isEn
+      ? "Very slow with tiny space gains compared to level 9."
+      : "Muito lento com ganho diminuto de espaço em relação ao nível 9.",
     colorClass: "text-rose-600 dark:text-rose-400",
   };
 }
 
-function getLzma2Speed(level: number): string {
-  if (level <= 3) return "~40–70 MB/s (Rápido para LZMA2)";
-  if (level <= 6) return "~18–35 MB/s (Equilibrado)";
-  return "~5–15 MB/s (Compressão alta / mais lento)";
+function getLzma2Speed(level: number, isEn: boolean): string {
+  if (level <= 3) {
+    return isEn ? "Fast for LZMA2" : "Rápido para LZMA2";
+  }
+  if (level <= 6) return isEn ? "Balanced" : "Equilibrado";
+  return isEn ? "High compression · slower" : "Compressão alta · mais lento";
 }
 
 function previewExtension(format: ArchiveFormat, itemCount: number): string {
@@ -110,76 +157,124 @@ const ZSTD_PRESET_BANDS = [
   {
     level: 2,
     title: "1–3",
-    sub: "Ultra-rápido",
-    speed: "~350–500 MB/s",
-    tip: "Níveis 1–3 (~350–500 MB/s): Ultra-rápido; útil para volumes gigantes com pouca compressão extra.",
+    subPt: "Ultra-rápido",
+    subEn: "Ultra-fast",
+    tipPt:
+      "Níveis 1–3: Ultra-rápido; útil para volumes gigantes com pouca compressão extra.",
+    tipEn:
+      "Levels 1–3: Ultra-fast; useful for huge volumes with light extra compression.",
   },
   {
     level: 5,
     title: "4–6",
-    sub: "Ideal Rápido",
-    speed: "~200–300 MB/s",
-    tip: "Níveis 4–6 (~200–300 MB/s): Faixa ideal rápida para grandes quantidades de dados.",
+    subPt: "Ideal Rápido",
+    subEn: "Ideal Fast",
+    tipPt: "Níveis 4–6: Faixa ideal rápida para grandes quantidades de dados.",
+    tipEn: "Levels 4–6: Fast ideal range for large amounts of data.",
   },
   {
     level: 7,
     title: "7",
-    sub: "Ideal Padrão",
-    speed: "~150–190 MB/s",
-    tip: "Nível 7 (~150–190 MB/s): Ideal padrão · melhor custo-benefício.",
+    subPt: "Ideal Padrão",
+    subEn: "Ideal Balanced",
+    tipPt: "Nível 7: Ideal padrão · melhor custo-benefício.",
+    tipEn: "Level 7: Default ideal · best balance.",
   },
   {
     level: 9,
     title: "8–9",
-    sub: "Ideal Compacto",
-    speed: "~90–140 MB/s",
-    tip: "Níveis 8–9 (~90–140 MB/s): Faixa ideal compacta · menor tamanho sem lentidão extrema.",
+    subPt: "Ideal Compacto",
+    subEn: "Ideal Compact",
+    tipPt:
+      "Níveis 8–9: Faixa ideal compacta · menor tamanho sem lentidão extrema.",
+    tipEn:
+      "Levels 8–9: Compact ideal range · smaller size without extreme slowdowns.",
   },
   {
     level: 11,
     title: "10–11",
-    sub: "Lento",
-    speed: "~40–75 MB/s",
-    tip: "Níveis 10–11 (~40–75 MB/s): Metade da velocidade com ganho pequeno.",
+    subPt: "Lento",
+    subEn: "Slow",
+    tipPt: "Níveis 10–11: Mais lento, com ganho pequeno.",
+    tipEn: "Levels 10–11: Slower, with a small compression gain.",
   },
   {
     level: 16,
     title: "12–19",
-    sub: "Muito lento",
-    speed: "~3–25 MB/s",
-    tip: "Níveis 12–19 (~3–25 MB/s): Muito lento com ganho diminuto.",
+    subPt: "Muito lento",
+    subEn: "Very slow",
+    tipPt: "Níveis 12–19: Muito lento com ganho diminuto de espaço.",
+    tipEn: "Levels 12–19: Very slow with tiny extra space gain.",
   },
 ];
 
-const ZSTD_MARKERS: { val: number; label: string; highlight?: boolean }[] = [
-  { val: 1, label: "1" },
-  { val: 4, label: "4", highlight: true },
-  { val: 7, label: "7 (Ideal)", highlight: true },
-  { val: 9, label: "9", highlight: true },
-  { val: 11, label: "11" },
-  { val: 19, label: "19" },
+const ZSTD_MARKERS: { val: number; labelPt: string; labelEn: string; highlight?: boolean }[] = [
+  { val: 1, labelPt: "1", labelEn: "1" },
+  { val: 4, labelPt: "4", labelEn: "4", highlight: true },
+  { val: 7, labelPt: "7 (Ideal)", labelEn: "7 (Ideal)", highlight: true },
+  { val: 9, labelPt: "9", labelEn: "9", highlight: true },
+  { val: 11, labelPt: "11", labelEn: "11" },
+  { val: 19, labelPt: "19", labelEn: "19" },
 ];
 
 export function OutputTab({
+  files,
+  mediaConfig,
   wantPack,
   onChangeWantPack,
   packConfig,
   onChangePackConfig,
+  onResetPack,
+  outputAdvancedConfig,
+  onChangeOutputAdvancedConfig,
+  outputPlan,
+  archivePreview,
+  archiveNameInvalid,
+  archiveSuffixMayChange,
+  systemThreads,
   destinationKind,
+  canDeleteAfterEach,
+  canUseProgressivePack,
+  deleteAfterEach,
+  onChangeDeleteAfterEach,
   onChangeDestinationKind,
   customTargetDir,
   resolvedDefaultDir,
   onChangeCustomTargetDir,
   itemCount,
   documentCount,
+  disabled = false,
+  error = null,
+  onGoToStatus,
 }: OutputTabProps) {
+  const { lang, tr } = useI18n();
+  const isEn = lang === "en";
   const [autoSwitchedTo7z, setAutoSwitchedTo7z] = useState(false);
+  const [perFileModalOpen, setPerFileModalOpen] = useState(false);
+  const canCustomize = packConfig.mode === "advanced" && wantPack;
+  const customOutput = usesCustomOutput(wantPack, packConfig, outputAdvancedConfig);
+  const hasMainPack = outputPlan.mainPackFiles.length > 0;
+  const { blockCount, detachedCount, overrideCount } = outputPlan;
+  const customSummary = outputAdvancedConfig.splitMode === "none"
+    ? overrideCount > 0
+      ? tr(`Lista individual · ${overrideCount} personalizado(s)`, `Individual list · ${overrideCount} customized`)
+      : tr("Lista individual", "Individual list")
+    : [
+        outputAdvancedConfig.splitMode === "by_type" ? tr("Por tipo", "By type") : tr("Por extensão", "By extension"),
+        tr(`${blockCount} bloco(s)`, `${blockCount} group(s)`),
+        detachedCount > 0 ? tr(`${detachedCount} fora dos blocos`, `${detachedCount} outside groups`) : null,
+      ].filter(Boolean).join(" · ");
 
   const effectiveFormat = resolveEffectivePackFormat(packConfig);
   const effectiveTargetDir = customTargetDir.trim() || resolvedDefaultDir;
+  const passwordEmpty =
+    packConfig.encrypt &&
+    effectiveFormat !== "zst" &&
+    packConfig.password.trim().length === 0;
   const passwordsMismatch =
     packConfig.encrypt &&
-    packConfig.passwordConfirm.length > 0 &&
+    effectiveFormat !== "zst" &&
+    !passwordEmpty &&
     packConfig.password !== packConfig.passwordConfirm;
 
   const containerKind: ContainerKind =
@@ -190,10 +285,11 @@ export function OutputTab({
         : "zst";
 
   async function handlePickFolder() {
+    if (disabled) return;
     const dir = await open({
       directory: true,
       multiple: false,
-      title: "Escolha a pasta de saída",
+      title: tr("Escolha a pasta de saída", "Choose output folder"),
     });
     if (typeof dir === "string" && dir.length > 0) {
       onChangeCustomTargetDir(dir);
@@ -201,12 +297,13 @@ export function OutputTab({
   }
 
   function handleContainerSelect(container: ContainerKind) {
+    if (disabled) return;
     setAutoSwitchedTo7z(false);
     if (container === "zst") {
       onChangePackConfig({
         ...packConfig,
         format: "zst",
-        level: Math.min(19, Math.max(1, packConfig.level || 7)),
+        level: packConfig.format === "zip" || packConfig.format === "7z_lzma2" ? 7 : packConfig.level,
         encrypt: false,
       });
     } else if (container === "7z") {
@@ -215,8 +312,8 @@ export function OutputTab({
         ...packConfig,
         format: keepLzma2 ? "7z_lzma2" : "7z",
         level: keepLzma2
-          ? Math.min(9, Math.max(1, packConfig.level || 5))
-          : Math.min(19, Math.max(1, packConfig.level || 7)),
+          ? packConfig.level
+          : packConfig.format === "zip" ? 7 : packConfig.level,
       });
     } else {
       onChangePackConfig({
@@ -228,10 +325,8 @@ export function OutputTab({
   }
 
   function handle7zAlgorithmSelect(fmt: "7z" | "7z_lzma2") {
-    const nextLevel =
-      fmt === "7z_lzma2"
-        ? Math.min(9, Math.max(1, packConfig.level > 9 ? 5 : packConfig.level || 5))
-        : Math.min(19, Math.max(1, packConfig.level || 7));
+    if (disabled) return;
+    const nextLevel = fmt === packConfig.format ? packConfig.level : defaultPackLevel(fmt);
     onChangePackConfig({
       ...packConfig,
       format: fmt,
@@ -240,13 +335,18 @@ export function OutputTab({
   }
 
   function handleToggleEncrypt(checked: boolean) {
-    if (checked && packConfig.format === "zst") {
+    if (disabled) return;
+    if (checked && effectiveFormat === "zst") {
       setAutoSwitchedTo7z(true);
       onChangePackConfig({
         ...packConfig,
         encrypt: true,
-        format: "7z",
-        level: Math.min(19, Math.max(1, packConfig.level || 7)),
+        ...(packConfig.mode === "advanced"
+          ? {
+              format: "7z",
+              level: packConfig.format === "zip" || packConfig.format === "7z_lzma2" ? 7 : packConfig.level,
+            }
+          : {}),
       });
     } else {
       if (!checked) setAutoSwitchedTo7z(false);
@@ -257,145 +357,304 @@ export function OutputTab({
     }
   }
 
+  function handleToggleZipCompat(checked: boolean) {
+    if (disabled) return;
+    if (checked) setAutoSwitchedTo7z(false);
+    onChangePackConfig({
+      ...packConfig,
+      useZipCompat: checked,
+    });
+  }
+
   const clampedZstdLevel = Math.min(19, Math.max(1, packConfig.level));
-  const zstdInfo = getZstdInfo(clampedZstdLevel);
+  const zstdInfo = getZstdInfo(clampedZstdLevel, isEn);
   const clampedLzma2Level = Math.min(9, Math.max(1, packConfig.level));
 
+  const threadThresholds = getThreadThresholds(systemThreads);
+  const activeAdvancedThreads = clampAdvancedThreads(packConfig.threads, systemThreads);
+  const threadZone = evaluateThreadZone(activeAdvancedThreads, systemThreads);
+  const isThreadRedWarning = threadZone === "low" || threadZone === "high";
+  const threadHoverWarning = tr(
+    "Valores muito baixos deixam a compactação muito lenta. Valores muito altos podem sobrecarregar o computador e deixá-lo lento se você quiser fazer outra coisa ao mesmo tempo.",
+    "Very low values make archiving very slow. Very high values can overload your computer and make it sluggish if you want to do other tasks at the same time.",
+  );
+
   return (
-    <div className="space-y-7 max-w-6xl mx-auto">
-      {/* ETAPA 1: Packaging Strategy */}
-      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-emerald-500 bg-white dark:bg-zinc-900 p-5 shadow-sm space-y-4">
-        <div className="space-y-1.5">
-          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-            Etapa 1 · Estratégia de Saída
+    <div className="space-y-4 max-w-6xl mx-auto">
+      {disabled && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <span className="font-medium">
+            {tr(
+              "Processamento em andamento — opções de saída e empacotamento estão bloqueadas até concluir ou cancelar.",
+              "Processing in progress — output and packaging options are locked until it completes or is cancelled.",
+            )}
           </span>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
-            Como deseja salvar os arquivos finais?
+          {onGoToStatus && (
+            <button
+              type="button"
+              onClick={onGoToStatus}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold transition cursor-pointer shrink-0"
+            >
+              {tr("Ir para Status", "Go to Status")}
+            </button>
+          )}
+        </div>
+      )}
+
+      {error && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-sm text-red-700 dark:text-red-300">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span className="font-medium">{error}</span>
+        </div>
+      )}
+
+      {/* ETAPA 1: Packaging Strategy */}
+      <section
+        className={`rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-emerald-500 bg-paper dark:bg-zinc-900 p-4 shadow-sm space-y-3 ${
+          disabled ? "opacity-75" : ""
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+            {tr("Etapa 1 · Estratégia de Saída", "Step 1 · Output Strategy")}
+          </span>
+          <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+            {tr("Como deseja salvar os arquivos finais?", "How do you want to save the final files?")}
           </h2>
-          <p className="text-sm text-slate-600 dark:text-zinc-400">
-            Escolha entre manter os arquivos individuais ou reunir tudo em um único pacote compactado.
-          </p>
+          <HoverTooltip
+            content={packConfig.mode === "advanced"
+              ? tr("Ao empacotar, escolha um pacote único ou personalize a saída.", "When packing, choose a single archive or customize the output.")
+              : tr("Escolha entre arquivos separados ou um pacote único.", "Choose separate files or one archive.")}
+          >
+            <Info className="w-4 h-4 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-help" />
+          </HoverTooltip>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <button
             type="button"
+            disabled={disabled}
             onClick={() => onChangeWantPack(false)}
-            className={`text-left p-4 rounded-xl border-2 transition cursor-pointer ${
+            className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
               !wantPack
                 ? "border-emerald-500 bg-emerald-500/8 dark:bg-emerald-500/10"
                 : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
             }`}
           >
-            <div className="flex items-center justify-between gap-2 mb-1.5">
-              <span className="inline-flex items-center gap-2 font-bold text-base text-slate-900 dark:text-zinc-100">
-                <Files className="w-5 h-5 text-emerald-500" />
-                Manter arquivos separados
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <span className="inline-flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-zinc-100">
+                <Files className="w-4 h-4 text-emerald-500" />
+                {tr("Manter arquivos separados", "Keep separate files")}
               </span>
-              {!wantPack && <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />}
+              {!wantPack && <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />}
             </div>
-            <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Cada mídia otimizada é salva individualmente. Documentos incluídos na fila são copiados sem alteração.
+            <p className="text-xs text-slate-600 dark:text-zinc-400">
+              {tr(
+                "Salva cada mídia individualmente; documentos não são comprimidos.",
+                "Saves each media individually; documents are copied uncompressed.",
+              )}
             </p>
           </button>
 
           <button
             type="button"
+            disabled={disabled}
             onClick={() => onChangeWantPack(true)}
-            className={`text-left p-4 rounded-xl border-2 transition cursor-pointer ${
+            className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
               wantPack
                 ? "border-emerald-500 bg-emerald-500/8 dark:bg-emerald-500/10"
                 : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
             }`}
           >
-            <div className="flex items-center justify-between gap-2 mb-1.5">
-              <span className="inline-flex items-center gap-2 font-bold text-base text-slate-900 dark:text-zinc-100">
-                <Archive className="w-5 h-5 text-emerald-500" />
-                Empacotar tudo em um único arquivo
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <span className="inline-flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-zinc-100">
+                <Archive className="w-4 h-4 text-emerald-500" />
+                {tr("Empacotar", "Pack into an archive")}
               </span>
-              {wantPack && <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />}
+              {wantPack && <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />}
             </div>
-            <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Agrupa todos os arquivos em um pacote compacto com Zstandard ou LZMA2 — ideal para reduzir PDFs, documentos e pastas inteiras sem perda de qualidade.
+            <p className="text-xs text-slate-600 dark:text-zinc-400">
+              {packConfig.mode === "advanced"
+                ? tr("Permite um pacote único ou uma organização personalizada.", "Use a single archive or customize how files are packed.")
+                : tr("Reúne os arquivos em um pacote único.", "Bundles files into one archive.")}
             </p>
           </button>
         </div>
 
-        {documentCount > 0 && !wantPack && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
-            <Info className="w-4 h-4 shrink-0 mt-0.5" />
+        {documentCount > 0 && !wantPack && !outputPlan.hasAnyPack && (
+          <div className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <Info className="w-4 h-4 shrink-0" />
             <span>
-              Você possui {documentCount} documento(s) ou outro(s) arquivo(s) na fila. Sem o empacotamento, eles não serão comprimidos.
+              {tr(
+                `Você possui ${documentCount} documento(s) ou outro(s) arquivo(s) na fila. Sem empacotamento, eles não serão comprimidos.`,
+                `You have ${documentCount} document(s) or other file(s) queued. Without archiving, they will not be compressed.`,
+              )}
             </span>
+            <button type="button" disabled={disabled} onClick={() => onChangeWantPack(true)} className="ml-auto shrink-0 rounded-lg border border-amber-500/30 px-2.5 py-1 font-semibold hover:bg-amber-500/15 disabled:opacity-50">
+              {tr("Empacotar tudo", "Bundle everything")}
+            </button>
           </div>
         )}
+
       </section>
 
+      {canCustomize && (
+        <section
+          className={`advanced-appear rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-emerald-500 bg-paper dark:bg-zinc-900 p-4 shadow-sm space-y-3 ${
+            disabled ? "opacity-75" : ""
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+              {tr("Avançado · Organização", "Advanced · Organization")}
+            </span>
+            <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+              {tr("Organização do pacote", "Archive organization")}
+            </h2>
+            <HoverTooltip
+              content={tr(
+                "Use Padrão para reunir tudo em um pacote único com as opções abaixo, ou Personalizado para separar por tipo, extensão ou definir saída individual.",
+                "Use Standard to bundle everything into a single archive with the settings below, or Custom to split by file type, extension, or per-file output.",
+              )}
+            >
+              <Info className="w-4 h-4 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-help" />
+            </HoverTooltip>
+          </div>
+
+          <div className="inline-grid grid-cols-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-950/60 p-1 gap-1 w-full sm:w-72">
+            {[false, true].map((enabled) => {
+              const active = customOutput === enabled;
+              return (
+                <button
+                  key={String(enabled)}
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={active}
+                  onClick={() => {
+                    const nextEnabled = enabled && !customOutput;
+                    if (!nextEnabled) setPerFileModalOpen(false);
+                    onChangeOutputAdvancedConfig({ ...outputAdvancedConfig, enabled: nextEnabled });
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    active
+                      ? enabled
+                        ? "bg-emerald-600 text-white shadow-xs"
+                        : "bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-xs"
+                      : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  {enabled ? tr("Personalizado", "Custom") : tr("Padrão", "Standard")}
+                </button>
+              );
+            })}
+          </div>
+
+          {customOutput && (
+            <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+              <span className="text-xs text-slate-600 dark:text-zinc-300 font-medium">
+                {customSummary}
+              </span>
+              <button
+                type="button"
+                disabled={disabled || files.length === 0}
+                onClick={() => setPerFileModalOpen(true)}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{tr("Configurar arquivos e pacotes", "Configure files and archives")}</span>
+                {(overrideCount > 0 || outputAdvancedConfig.splitMode !== "none") && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                    {outputAdvancedConfig.splitMode !== "none" ? blockCount : overrideCount}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* ETAPA 2: Destination */}
-      <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-sky-500 bg-white dark:bg-zinc-900 p-5 shadow-sm space-y-4">
-        <div className="space-y-1.5">
+      <section
+        className={`rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-sky-500 bg-paper dark:bg-zinc-900 p-4 shadow-sm space-y-3 ${
+          disabled ? "opacity-75" : ""
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-sky-500/15 text-sky-700 dark:text-sky-300">
-            Etapa 2 · Pasta de Destino
+            {tr("Etapa 2 · Pasta de Destino", "Step 2 · Destination Folder")}
           </span>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
-            Onde salvar os resultados?
+          <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+            {tr("Onde salvar os resultados?", "Where should results be saved?")}
           </h2>
-          <p className="text-sm text-slate-600 dark:text-zinc-400">
-            Defina o destino dos arquivos processados ou se deseja substituir os originais no local.
-          </p>
+          <HoverTooltip
+            content={tr(
+              "Defina o destino dos arquivos processados ou se deseja substituir os originais no local.",
+              "Choose the destination for processed files or whether to replace originals in place.",
+            )}
+          >
+            <Info className="w-4 h-4 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-help" />
+          </HoverTooltip>
         </div>
 
         <div
           className={`grid grid-cols-1 ${
-            wantPack ? "md:grid-cols-2" : "md:grid-cols-3"
-          } gap-3.5`}
+            outputPlan.hasAnyPack ? "md:grid-cols-2" : "md:grid-cols-3"
+          } gap-3`}
         >
           {/* Pasta escolhida */}
           <button
             type="button"
+            disabled={disabled}
             onClick={() => onChangeDestinationKind("another_folder")}
-            className={`text-left p-4 rounded-xl border-2 transition cursor-pointer ${
+            className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
               destinationKind === "another_folder"
                 ? "border-sky-500 bg-sky-500/8 dark:bg-sky-500/10"
                 : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
             }`}
           >
             <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="inline-flex items-center gap-2 font-semibold text-slate-900 dark:text-zinc-100">
+              <span className="inline-flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-zinc-100">
                 <FolderOpen className="w-4 h-4 text-sky-500" />
-                📁 Pasta escolhida
+                {tr("Pasta escolhida", "Chosen folder")}
               </span>
               {destinationKind === "another_folder" && (
                 <CheckCircle2 className="w-4 h-4 text-sky-500 shrink-0" />
               )}
             </div>
             <p className="text-xs text-slate-600 dark:text-zinc-400">
-              Salva em uma nova pasta preservando todos os arquivos originais intactos.
+              {tr(
+                "Salva em outra pasta e preserva originais intactos.",
+                "Saves to a folder and keeps originals untouched.",
+              )}
             </p>
           </button>
 
-          {/* Renomear com _omega (ONLY when Manter arquivos separados) */}
-          {!wantPack && (
+          {/* Renomear com _omega (ONLY when all outputs are loose/separate) */}
+          {!outputPlan.hasAnyPack && (
             <button
               type="button"
+              disabled={disabled}
               onClick={() => onChangeDestinationKind("rename_omega")}
-              className={`text-left p-4 rounded-xl border-2 transition cursor-pointer ${
+              className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
                 destinationKind === "rename_omega"
                   ? "border-sky-500 bg-sky-500/8 dark:bg-sky-500/10"
                   : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
               }`}
             >
               <div className="flex items-center justify-between gap-2 mb-1">
-                <span className="inline-flex items-center gap-2 font-semibold text-slate-900 dark:text-zinc-100">
+                <span className="inline-flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-zinc-100">
                   <Pencil className="w-4 h-4 text-sky-500" />
-                  ✏️ Renomear com _omega na mesma pasta
+                  {tr("Renomear com _omega", "Rename with _omega")}
                 </span>
                 {destinationKind === "rename_omega" && (
                   <CheckCircle2 className="w-4 h-4 text-sky-500 shrink-0" />
                 )}
               </div>
               <p className="text-xs text-slate-600 dark:text-zinc-400">
-                Cria cópias otimizadas ao lado dos originais com o sufixo _omega.
+                {tr(
+                  "Cria cópias ao lado dos originais com _omega.",
+                  "Saves optimized copies beside originals with _omega.",
+                )}
               </p>
             </button>
           )}
@@ -403,165 +662,385 @@ export function OutputTab({
           {/* Substituir arquivos originais */}
           <button
             type="button"
+            disabled={disabled}
             onClick={() => onChangeDestinationKind("replace_originals")}
-            className={`text-left p-4 rounded-xl border-2 transition cursor-pointer ${
+            className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
               destinationKind === "replace_originals"
                 ? "border-red-500 bg-red-500/8 dark:bg-red-500/10"
                 : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
             }`}
           >
             <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="inline-flex items-center gap-2 font-semibold text-slate-900 dark:text-zinc-100">
+              <span className="inline-flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-zinc-100">
                 <Flame className="w-4 h-4 text-red-500" />
-                🔥 Substituir arquivos originais
+                {tr("Substituir originais", "Replace originals")}
               </span>
               {destinationKind === "replace_originals" && (
                 <CheckCircle2 className="w-4 h-4 text-red-500 shrink-0" />
               )}
             </div>
             <p className="text-xs text-slate-600 dark:text-zinc-400">
-              Envia os originais para a Lixeira por segurança — escolha ideal caso queira substituir no local e economizar espaço em disco imediatamente (basta esvaziar a Lixeira após conferir).
+              {tr(
+                "Envia os originais para a Lixeira após concluir.",
+                "Moves originals to Recycle Bin after completion.",
+              )}
             </p>
           </button>
         </div>
 
         {destinationKind === "another_folder" && (
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <div className="flex-1 min-w-[240px] rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3.5 py-2.5 text-sm text-slate-700 dark:text-zinc-200 truncate">
-              {effectiveTargetDir || "Mesma pasta do primeiro arquivo (/OmegaCompress_Saida)"}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div title={effectiveTargetDir || undefined} className="flex-1 min-w-[240px] rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3 py-2 text-xs text-slate-700 dark:text-zinc-200 truncate">
+              {effectiveTargetDir ||
+                tr(
+                  "Automática (pasta do primeiro arquivo / OmegaCompress_Saida)",
+                  "Automatic (first file's folder / OmegaCompress_Saida)",
+                )}
             </div>
             <button
               type="button"
+              disabled={disabled}
               onClick={handlePickFolder}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 cursor-pointer"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
-              <FolderOpen className="w-4 h-4 text-sky-500" />
-              Alterar Pasta
+              <FolderOpen className="w-3.5 h-3.5 text-sky-500" />
+              {tr("Alterar Pasta", "Change Folder")}
             </button>
           </div>
         )}
 
-        {destinationKind === "replace_originals" && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-300">
-            <Info className="w-4 h-4 shrink-0 mt-0.5" />
+        {canDeleteAfterEach && (
+          <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-slate-200 p-3 text-xs dark:border-zinc-800">
+            <input
+              type="checkbox"
+              checked={deleteAfterEach}
+              disabled={disabled}
+              onChange={(event) => onChangeDeleteAfterEach(event.target.checked)}
+              className="mt-0.5 accent-red-600"
+            />
             <span>
-              Os arquivos originais são movidos para a Lixeira por segurança após o processamento bem-sucedido — escolha ideal caso queira substituir no local e economizar espaço em disco imediatamente (basta esvaziar a Lixeira após conferir). Uma confirmação será solicitada ao iniciar.
+              <strong className="block">{tr("Liberar espaço após cada arquivo", "Free space after each file")}</strong>
+              {canUseProgressivePack
+                ? tr("Grava e verifica cada entrada do pacote antes de excluir o original. O pacote pode ser retomado ou finalizado após uma interrupção.",
+                     "Writes and verifies each archive entry before deleting its source. The archive can be resumed or finished after an interruption.")
+                : tr("Grava e valida cada saída antes de excluir permanentemente o original, sem usar a Lixeira.",
+                     "Writes and verifies each output before permanently deleting its original, bypassing the Recycle Bin.")}
+            </span>
+          </label>
+        )}
+
+        {destinationKind === "replace_originals" && (
+          <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300">
+            <Info className="w-4 h-4 shrink-0" />
+            <span>
+              {deleteAfterEach
+                ? tr("A exclusão é permanente. Cancelar interrompe o restante do lote, mas não recupera originais já excluídos.",
+                     "Deletion is permanent. Canceling stops the rest of the batch, but cannot restore originals already deleted.")
+                : tr("Originais serão movidos para a Lixeira após validação. Confirmação será solicitada ao iniciar.",
+                     "Originals will be moved to the Recycle Bin after verification. Confirmation will be requested on start.")}
             </span>
           </div>
         )}
       </section>
 
-      {/* ETAPA 3: Pack Options (only when wantPack is true) */}
+      {/* ETAPA 3: Pack Options (when global packing or any main_pack override is active) */}
       {wantPack && (
-        <section className="rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-violet-500 bg-white dark:bg-zinc-900 p-5 shadow-sm space-y-5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-violet-500/15 text-violet-700 dark:text-violet-300">
-                  Etapa 3 · Formato, Algoritmo e Segurança
-                </span>
-                <ModeBadge mode={packConfig.mode} />
-              </div>
-              <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
-                Configurações do Pacote
-              </h2>
-              <p className="text-sm text-slate-600 dark:text-zinc-400">
-                Arquivo final previsto:{" "}
-                <strong className="text-slate-900 dark:text-zinc-100">
-                  {(packConfig.archiveName.trim() || "OmegaPack") +
-                    previewExtension(effectiveFormat, itemCount)}
-                </strong>
-              </p>
-            </div>
-
-            <ModeSwitch
-              mode={packConfig.mode}
-              onChange={(mode) => onChangePackConfig({ ...packConfig, mode })}
-            />
-          </div>
-
-          {/* Archive file name */}
-          <div className="space-y-1.5">
-            <label className="block text-sm font-medium text-slate-700 dark:text-zinc-300">
-              Nome do Pacote
-            </label>
-            <div className="flex items-center gap-2 max-w-md">
-              <input
-                type="text"
-                value={packConfig.archiveName}
-                onChange={(e) =>
-                  onChangePackConfig({ ...packConfig, archiveName: e.target.value })
-                }
-                placeholder="OmegaPack"
-                className="flex-1 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2 text-sm outline-none focus:border-violet-500"
-              />
-              <span className="text-sm font-mono font-semibold text-slate-500 dark:text-zinc-400">
-                {previewExtension(effectiveFormat, itemCount)}
+        <section
+          className={`rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-violet-500 bg-paper dark:bg-zinc-900 p-4 shadow-sm space-y-3.5 ${
+            disabled ? "opacity-75" : ""
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-violet-500/15 text-violet-700 dark:text-violet-300">
+                {tr("Etapa 3 · Formato, Algoritmo e Segurança", "Step 3 · Format, Algorithm & Security")}
               </span>
+              <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+                {customOutput
+                  ? tr("Configurações globais de pacote", "Global archive settings")
+                  : tr("Configurações do Pacote", "Archive Settings")}
+              </h2>
+              <ModeBadge mode={packConfig.mode} />
+              {onResetPack && <ResetButton onClick={() => {
+                setAutoSwitchedTo7z(false);
+                onResetPack();
+              }} disabled={disabled} />}
+            </div>
+
+            {hasMainPack && (
+              <div className="text-xs text-slate-600 dark:text-zinc-400">
+                {tr("Nome previsto:", "Expected file name:")}{" "}
+                <strong className="font-mono text-slate-900 dark:text-zinc-100">
+                  {archivePreview ?? "—"}
+                </strong>
+                {archiveSuffixMayChange && (
+                  <p>
+                    {tr(
+                      "Se a mídia original já estiver no tamanho ideal, a extensão original será mantida dentro do .zst.",
+                      "If the original media is already at ideal size, its original extension will be kept inside the .zst.",
+                    )}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {packConfig.mode === "basic" && (packConfig.level !== 7 || packConfig.threads != null ||
+            packConfig.format === "7z_lzma2" || (!packConfig.encrypt && packConfig.format !== "zst")) && (
+            <p className="text-xs text-slate-600 dark:text-zinc-400">
+              {tr("O Modo Padrão usa nível e threads automáticos. Os ajustes de formato, nível e threads do Modo Avançado ficam disponíveis ao voltar a ele.",
+                "Standard Mode uses automatic level and threads. Advanced format, level, and thread settings are available when you switch back.")}
+            </p>
+          )}
+
+          {/* Horizontal 2-column grid: Left = Archive Name (+ Standard Options), Right = Password Protection */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+            {/* Left column: Name & Standard options */}
+            <div className="space-y-3">
+              {(!customOutput || hasMainPack) && (
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                    {tr("Nome do Pacote", "Archive Name")}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      disabled={disabled}
+                      value={packConfig.archiveName}
+                      aria-invalid={archiveNameInvalid}
+                      aria-describedby={archiveNameInvalid ? "archive-name-error" : undefined}
+                      onChange={(e) =>
+                        onChangePackConfig({ ...packConfig, archiveName: e.target.value })
+                      }
+                      placeholder="OmegaPack"
+                      className="flex-1 min-w-0 rounded-xl border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-violet-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                    <span className="text-xs font-mono font-semibold text-slate-500 dark:text-zinc-400 px-2 py-2 rounded-xl bg-slate-100 dark:bg-zinc-800/80 shrink-0">
+                      {previewExtension(effectiveFormat, itemCount)}
+                    </span>
+                  </div>
+                  <p id="archive-name-error" role={archiveNameInvalid ? "alert" : undefined}
+                    className={`text-xs text-red-700 dark:text-red-300 ${archiveNameInvalid ? "" : "invisible"}`}>
+                    {tr("Digite um nome de arquivo válido para o Windows.", "Enter a valid Windows file name.")}
+                  </p>
+                </div>
+              )}
+
+              {packConfig.mode === "basic" && (
+                <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      className={`inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-zinc-200 select-none ${
+                        disabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={disabled}
+                        checked={packConfig.useZipCompat}
+                        onChange={(e) => handleToggleZipCompat(e.target.checked)}
+                        className="w-4 h-4 accent-amber-500 cursor-pointer disabled:cursor-not-allowed"
+                      />
+                      <span>
+                        {tr("Compatibilidade universal (.zip)", "Universal compatibility (.zip)")}
+                      </span>
+                    </label>
+
+                    <HoverTooltip
+                      content={tr(
+                        "O formato .zip (Deflate) demora mais para compactar e gera pacotes maiores do que .tar.zst ou .7z. Marque apenas se quem for abrir não tiver Windows 11, 7-Zip ou WinRAR.",
+                        ".zip (Deflate) takes longer to archive and compresses less (larger files) than .tar.zst or .7z. Enable only if opening on older systems without Windows 11, 7-Zip, or WinRAR.",
+                      )}
+                    >
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 cursor-help">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        {tr("Demora mais · Compacta menos", "Slower · Compresses less")}
+                        <Info className="w-3 h-3 shrink-0 opacity-80" />
+                      </span>
+                    </HoverTooltip>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-zinc-800/80 text-[11px] text-slate-600 dark:text-zinc-400">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-zinc-300">
+                      {packConfig.useZipCompat
+                        ? tr("Deflate · Nível 5", "Deflate · Level 5")
+                        : tr(
+                            "Compressão Automática (Nível 7)",
+                            "Smart Auto Compression (Level 7)",
+                          )}
+                      <HoverTooltip
+                        content={tr(
+                          `No Modo Padrão sem .zip, seus arquivos são empacotados em ${itemCount <= 1 ? ".zst" : ".tar.zst"} (Zstandard) ou .7z (Zstandard + AES-256) caso ative senha. Com .zip marcado, usa Deflate universal com suporte a senha.`,
+                          `In Standard Mode without .zip, files archive into ${itemCount <= 1 ? ".zst" : ".tar.zst"} (Zstandard), or .7z (Zstandard + AES-256) with a password. With .zip checked, uses universal Deflate with password support.`,
+                        )}
+                      >
+                        <Info className="w-3.5 h-3.5 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-help shrink-0" />
+                      </HoverTooltip>
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-medium">
+                      <Cpu className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      {threadThresholds.recommended}/{systemThreads} threads
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Right column: Password Protection */}
+            <div className="rounded-xl border border-slate-200/80 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-zinc-950/40 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  className={`inline-flex items-center gap-2 text-sm font-medium text-slate-800 dark:text-zinc-200 select-none ${
+                    disabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={disabled}
+                    checked={packConfig.encrypt}
+                    onChange={(e) => handleToggleEncrypt(e.target.checked)}
+                    className="w-4 h-4 accent-violet-500 cursor-pointer disabled:cursor-not-allowed"
+                  />
+                  <Lock className="w-4 h-4 text-amber-500" />
+                  {tr("Proteger pacote com senha", "Protect archive with a password")}
+                </label>
+
+                <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400">
+                  AES-256
+                </span>
+              </div>
+
+              {autoSwitchedTo7z && packConfig.encrypt && !packConfig.useZipCompat && (
+                <div className="flex items-center gap-2 rounded-lg border border-violet-500/30 bg-violet-500/10 px-2.5 py-1.5 text-[11px] text-violet-800 dark:text-violet-300">
+                  <Info className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {tr(
+                      "Formato ajustado para .7z (Zstandard) para habilitar criptografia AES-256.",
+                      "Format switched to .7z (Zstandard) to enable AES-256 encryption.",
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {packConfig.encrypt ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <PasswordInput
+                    aria-label={tr("Digite a senha", "Enter password")}
+                    disabled={disabled}
+                    value={packConfig.password}
+                    onChange={(e) =>
+                      onChangePackConfig({ ...packConfig, password: e.target.value })
+                    }
+                    placeholder={tr("Digite a senha", "Enter password")}
+                    className="rounded-xl border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-violet-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                  />
+                  <PasswordInput
+                    aria-label={tr("Confirme a senha", "Confirm password")}
+                    disabled={disabled}
+                    value={packConfig.passwordConfirm}
+                    onChange={(e) =>
+                      onChangePackConfig({
+                        ...packConfig,
+                        passwordConfirm: e.target.value,
+                      })
+                    }
+                    placeholder={tr("Confirme a senha", "Confirm password")}
+                    className="rounded-xl border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-violet-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                  />
+                  <p className={`min-h-4 text-xs sm:col-span-2 ${
+                    passwordEmpty ? "font-medium text-amber-700 dark:text-amber-300" : "text-red-600 dark:text-red-400"
+                  } ${passwordEmpty || passwordsMismatch ? "" : "invisible"}`}>
+                    {passwordEmpty
+                      ? tr("Digite uma senha para proteger o pacote.", "Enter a password to protect the archive.")
+                      : packConfig.passwordConfirm
+                        ? tr("As senhas digitadas não coincidem.", "The entered passwords do not match.")
+                        : tr("Confirme a senha para continuar.", "Confirm the password to continue.")}
+                  </p>
+                  {effectiveFormat === "zip" && (
+                    <p className="sm:col-span-2 text-xs text-amber-800 dark:text-amber-300">
+                      {tr("Este ZIP usa AES-256. Para abrir, use o Visualizador do OmegaCompress ou outro app com suporte a ZIP criptografado com AES.",
+                        "This ZIP uses AES-256. Open it in the OmegaCompress viewer or another app that supports AES-encrypted ZIP archives.")}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  {effectiveFormat === "zst"
+                    ? tr(
+                        "Opcional: marcar mudará o formato automaticamente para .7z com senha AES-256.",
+                        "Optional: enabling switches automatically to .7z with AES-256 encryption.",
+                      )
+                    : tr(
+                        "Opcional: criptografa todo o conteúdo do pacote com senha AES-256.",
+                        "Optional: encrypts all archive contents with an AES-256 password.",
+                      )}
+                </p>
+              )}
             </div>
           </div>
 
-          {packConfig.mode === "basic" ? (
-            <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 p-4 text-sm text-slate-700 dark:text-zinc-300 space-y-1.5">
-              <p className="font-semibold text-slate-900 dark:text-zinc-100">
-                Compressão Automática Inteligente (Nível 7 · ~150–190 MB/s)
-              </p>
-              <p>
-                No Modo Padrão, seus arquivos são empacotados em{" "}
-                <strong>{itemCount <= 1 ? ".zst" : ".tar.zst"} (Zstandard)</strong> no nível ideal padrão para máxima velocidade e taxa de redução. Caso você ative a proteção por senha abaixo, o pacote usa automaticamente o formato criptografado{" "}
-                <strong>.7z (Zstandard + AES-256)</strong>.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-5">
+          {packConfig.mode !== "basic" && (
+            <div className="advanced-appear space-y-4 pt-1 border-t border-slate-200/70 dark:border-zinc-800/80">
               {/* 1) Formato do Pacote */}
               <div className="space-y-2 rounded-xl border border-slate-200/80 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-zinc-950/40 p-4">
                 <span className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
-                  1) Formato do Pacote
+                  {tr("1) Formato do Pacote", "1) Archive Format")}
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                   <button
                     type="button"
+                    disabled={disabled}
                     onClick={() => handleContainerSelect("zst")}
-                    className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer ${
+                    className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
                       containerKind === "zst"
                         ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                        : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
+                        : "border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
                     }`}
                   >
                     <div className="font-bold text-sm">.zst / .tar.zst</div>
                     <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                      Pacote Zstandard direto (sem senha)
+                      {tr(
+                        "Pacote Zstandard direto (sem senha)",
+                        "Direct Zstandard archive (no password)",
+                      )}
                     </div>
                   </button>
 
                   <button
                     type="button"
+                    disabled={disabled}
                     onClick={() => handleContainerSelect("7z")}
-                    className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer ${
+                    className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
                       containerKind === "7z"
                         ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                        : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
+                        : "border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
                     }`}
                   >
                     <div className="font-bold text-sm">.7z</div>
                     <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                      Contêiner 7-Zip · Suporta senha AES-256
+                      {tr(
+                        "Contêiner 7-Zip · Suporta senha AES-256",
+                        "7-Zip container · Supports AES-256 password",
+                      )}
                     </div>
                   </button>
 
                   <button
                     type="button"
+                    disabled={disabled}
                     onClick={() => handleContainerSelect("zip")}
-                    className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer ${
+                    className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
                       containerKind === "zip"
                         ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                        : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
+                        : "border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
                     }`}
                   >
                     <div className="font-bold text-sm">.zip</div>
                     <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                      Contêiner ZIP universal · Suporta senha AES-256
+                      {tr(
+                        "Contêiner ZIP universal · Suporta senha AES-256",
+                        "Universal ZIP container · Supports AES-256 password",
+                      )}
                     </div>
                   </button>
                 </div>
@@ -569,48 +1048,81 @@ export function OutputTab({
 
               {/* 2) Algoritmo de Compressão */}
               <div className="space-y-3 rounded-xl border border-slate-200/80 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-zinc-950/40 p-4">
-                <span className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
-                  2) Algoritmo de Compressão
+                <span className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
+                  {tr("2) Algoritmo de Compressão", "2) Compression Algorithm")}
+                  {(packConfig.format === "7z_lzma2" || packConfig.format === "7z") && (
+                    <HoverTooltip
+                      content={
+                        packConfig.format === "7z_lzma2"
+                          ? tr(
+                              "O algoritmo LZMA2 em .7z abre nativamente no Windows 11, Linux, 7-Zip e WinRAR.",
+                              "LZMA2 inside .7z opens natively on Windows 11, Linux, 7-Zip, and WinRAR.",
+                            )
+                          : tr(
+                              "Arquivos .7z com Zstandard requerem 7-Zip-zstd, NanaZip, PeaZip ou o próprio OmegaCompress para abrir.",
+                              ".7z files using Zstandard require 7-Zip-zstd, NanaZip, PeaZip, or OmegaCompress to open.",
+                            )
+                      }
+                    >
+                      <Info className="w-3.5 h-3.5 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-help" />
+                    </HoverTooltip>
+                  )}
                 </span>
 
                 {containerKind === "7z" && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <HoverTooltip
                       className="w-full"
-                      content="Zstandard dentro de .7z: compacta muito mais rápido (~90–300 MB/s nos níveis ideais 4–9) mantendo excelente taxa de redução."
+                      content={tr(
+                        "Zstandard dentro de .7z: compacta muito mais rápido mantendo excelente taxa de redução.",
+                        "Zstandard inside .7z: compresses much faster with great compression ratio.",
+                      )}
                     >
                       <button
                         type="button"
+                        disabled={disabled}
                         onClick={() => handle7zAlgorithmSelect("7z")}
-                        className={`w-full text-left p-3.5 rounded-xl border-2 transition cursor-pointer ${
+                        className={`w-full text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
                           packConfig.format === "7z"
                             ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                            : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
+                            : "border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
                         }`}
                       >
                         <div className="font-bold text-sm">Zstandard (Zstd)</div>
                         <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                          Alta velocidade + ótima taxa de compressão
+                          {tr(
+                            "Alta velocidade + ótima taxa de compressão",
+                            "High speed + great compression ratio",
+                          )}
                         </div>
                       </button>
                     </HoverTooltip>
 
                     <HoverTooltip
                       className="w-full"
-                      content="LZMA2 padrão do 7-Zip (~5–70 MB/s dependendo do nível): compressão tradicional com compatibilidade nativa no Windows 11, Linux, 7-Zip e WinRAR."
+                      content={tr(
+                        "LZMA2 padrão do 7-Zip: compressão tradicional com compatibilidade nativa no Windows 11, Linux, 7-Zip e WinRAR.",
+                        "Standard 7-Zip LZMA2: traditional compression natively compatible with Windows 11, Linux, 7-Zip, and WinRAR.",
+                      )}
                     >
                       <button
                         type="button"
+                        disabled={disabled}
                         onClick={() => handle7zAlgorithmSelect("7z_lzma2")}
-                        className={`w-full text-left p-3.5 rounded-xl border-2 transition cursor-pointer ${
+                        className={`w-full text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
                           packConfig.format === "7z_lzma2"
                             ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                            : "border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
+                            : "border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 hover:border-slate-300 dark:hover:border-zinc-700"
                         }`}
                       >
-                        <div className="font-bold text-sm">LZMA2 (Padrão 7-Zip)</div>
+                        <div className="font-bold text-sm">
+                          {tr("LZMA2 (Padrão 7-Zip)", "LZMA2 (7-Zip Standard)")}
+                        </div>
                         <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                          Máxima compatibilidade em qualquer sistema
+                          {tr(
+                            "Máxima compatibilidade em qualquer sistema",
+                            "Maximum compatibility on any system",
+                          )}
                         </div>
                       </button>
                     </HoverTooltip>
@@ -619,117 +1131,136 @@ export function OutputTab({
 
                 {containerKind === "zst" && (
                   <div className="rounded-xl border border-violet-500/35 bg-violet-500/8 px-3.5 py-2.5 text-sm font-medium text-violet-800 dark:text-violet-300 flex items-center justify-between">
-                    <span>Algoritmo ativo: <strong>Zstandard (Zstd)</strong></span>
-                    <span className="text-xs opacity-80">Nativo do formato .zst / .tar.zst</span>
+                    <span>
+                      {tr("Algoritmo ativo:", "Active algorithm:")}{" "}
+                      <strong>Zstandard (Zstd)</strong>
+                    </span>
+                    <span className="text-xs opacity-80">
+                      {tr("Nativo do formato .zst / .tar.zst", "Native to .zst / .tar.zst")}
+                    </span>
                   </div>
                 )}
 
                 {containerKind === "zip" && (
                   <HoverTooltip
                     className="w-full"
-                    content="Deflate padrão no nível 5 (~60–110 MB/s): abre nativamente no Windows, macOS, celulares e qualquer utilitário ZIP."
+                    content={tr(
+                      "Deflate padrão no nível 5: ZIP sem senha abre nativamente nas plataformas mais comuns.",
+                      "Standard Deflate at level 5: Unencrypted ZIP archives open natively on most platforms.",
+                    )}
                   >
                     <div className="w-full rounded-xl border border-violet-500/35 bg-violet-500/8 px-3.5 py-2.5 text-sm font-medium text-violet-800 dark:text-violet-300 flex items-center justify-between">
-                      <span>Algoritmo ativo: <strong>Deflate (Nível 5)</strong></span>
-                      <span className="text-xs opacity-80">~60–110 MB/s · Nativo do formato .zip</span>
+                      <span>
+                        {tr("Algoritmo ativo:", "Active algorithm:")}{" "}
+                        <strong>{tr("Deflate (Nível 5)", "Deflate (Level 5)")}</strong>
+                      </span>
+                      <span className="text-xs opacity-80">
+                        {tr(
+                          "Nativo do formato .zip",
+                          "Native to .zip",
+                        )}
+                      </span>
                     </div>
                   </HoverTooltip>
                 )}
 
-                {/* Discrete compatibility note */}
-                {packConfig.format === "7z_lzma2" && (
-                  <p className="text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    O algoritmo LZMA2 em .7z abre nativamente no Windows 11, Linux, 7-Zip e WinRAR.
-                  </p>
-                )}
-                {packConfig.format === "7z" && (
-                  <p className="text-xs text-slate-500 dark:text-zinc-400 flex items-center gap-1.5">
-                    <Info className="w-3.5 h-3.5 shrink-0" />
-                    Nota: arquivos .7z com Zstandard requerem 7-Zip-zstd, NanaZip, PeaZip ou o próprio OmegaCompress para abrir.
-                  </p>
-                )}
-
                 {/* Zstandard Slider 1..19 */}
                 {(packConfig.format === "zst" || packConfig.format === "7z") && (
-                  <div className="space-y-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4">
+                  <div className="space-y-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                       <span className="font-semibold text-slate-800 dark:text-zinc-200 flex items-center gap-1.5">
-                        Nível de Compressão Zstandard (1–19)
-                        <HoverTooltip content="Os níveis 4 ao 9 são os ideais: 4–6 para empacotar mais rápido muitos dados (~200–300 MB/s); 7–9 para menor espaço mantendo ótima velocidade (~90–190 MB/s). Acima de 11 fica muito mais lento com ganho diminuto.">
+                        {tr(
+                          "Nível de Compressão Zstandard (1–19)",
+                          "Zstandard Compression Level (1–19)",
+                        )}
+                        <HoverTooltip
+                          content={tr(
+                            "Os níveis 4 ao 9 são os ideais: 4–6 para empacotar mais rápido muitos dados; 7–9 para menor espaço mantendo ótima velocidade. Acima de 11 fica muito mais lento com ganho diminuto de espaço.",
+                            "Levels 4–9 are ideal: 4–6 for faster packing of large datasets; 7–9 for smaller output while keeping great speed. Above 11 gets much slower for tiny extra space gain.",
+                          )}
+                        >
                           <HelpCircle className="w-4 h-4 text-slate-400 hover:text-violet-500 cursor-help" />
                         </HoverTooltip>
                       </span>
-                      <HoverTooltip content={`${zstdInfo.speed} · ${zstdInfo.description}`}>
+                      <HoverTooltip content={zstdInfo.description}>
                         <span className={`font-bold cursor-help ${zstdInfo.colorClass}`}>
-                          {zstdInfo.label} ({zstdInfo.speed})
+                          {zstdInfo.label}
                         </span>
                       </HoverTooltip>
                     </div>
 
-                    {/* Ideal range highlight + slider + exact mathematical markers */}
+                    {/* Unified slider track with ideal band highlight + exact mathematical markers */}
                     <div className="space-y-1.5">
-                      <div className="relative px-2">
-                        {/* Visual ideal band bar behind track (levels 4..9 = 16.67% to 44.44%) */}
-                        <div className="relative h-2 w-full rounded-full bg-slate-200 dark:bg-zinc-800 mb-1.5 overflow-hidden">
-                          <div
-                            className="absolute top-0 bottom-0 bg-emerald-500/45 dark:bg-emerald-500/50 rounded-full"
+                      <div className="flex items-start gap-1">
+                        <div className="relative flex-1 px-2 pt-1">
+                          <input
+                            type="range"
+                            disabled={disabled}
+                            min={1}
+                            max={19}
+                            step={1}
+                            value={clampedZstdLevel}
+                            onChange={(e) =>
+                              onChangePackConfig({
+                                ...packConfig,
+                                level: Number(e.target.value),
+                              })
+                            }
+                            title={tr(
+                              "Faixa ideal recomendada: níveis 4 a 9",
+                              "Recommended ideal range: levels 4 to 9",
+                            )}
                             style={{
-                              left: `${((4 - 1) / 18) * 100}%`,
-                              width: `${((9 - 4) / 18) * 100}%`,
+                              background:
+                                "linear-gradient(to right, rgba(148,163,184,0.35) 0% 16.67%, rgba(16,185,129,0.6) 16.67% 44.44%, rgba(148,163,184,0.35) 44.44% 58.33%, rgba(245,158,11,0.48) 58.33% 100%)",
                             }}
-                            title="Faixa ideal recomendada: níveis 4 a 9"
+                            className="range-zone-slider w-full cursor-pointer disabled:cursor-not-allowed"
                           />
-                        </div>
 
-                        <input
-                          type="range"
-                          min={1}
-                          max={19}
-                          step={1}
-                          value={clampedZstdLevel}
-                          onChange={(e) =>
-                            onChangePackConfig({
-                              ...packConfig,
-                              level: Number(e.target.value),
-                            })
-                          }
-                          className="w-full accent-emerald-500 cursor-pointer"
-                        />
-
-                        {/* Mathematically exact markers */}
-                        <div className="relative h-5 mt-0.5 text-[11px] text-slate-500 dark:text-zinc-400">
-                          {ZSTD_MARKERS.map((m) => {
-                            const pct = ((m.val - 1) / 18) * 100;
-                            const translate =
-                              m.val === 1
-                                ? "translate-x-0"
-                                : m.val === 19
-                                  ? "-translate-x-full"
-                                  : "-translate-x-1/2";
-                            return (
-                              <button
-                                key={m.val}
-                                type="button"
-                                onClick={() =>
-                                  onChangePackConfig({ ...packConfig, level: m.val })
-                                }
-                                style={{ left: `${pct}%` }}
-                                className={`absolute top-0 ${translate} whitespace-nowrap cursor-pointer hover:text-emerald-600 dark:hover:text-emerald-400 ${
-                                  m.highlight
-                                    ? "font-bold text-emerald-600 dark:text-emerald-400"
-                                    : ""
-                                }`}
-                              >
-                                {m.label}
-                              </button>
-                            );
-                          })}
+                          {/* Mathematically exact markers */}
+                          <div className="relative h-5 mt-0.5 text-[11px] text-slate-500 dark:text-zinc-400">
+                            {ZSTD_MARKERS.map((m) => {
+                              const pct = ((m.val - 1) / 18) * 100;
+                              const translate =
+                                m.val === 1
+                                  ? "translate-x-0"
+                                  : m.val === 19
+                                    ? "-translate-x-full"
+                                    : "-translate-x-1/2";
+                              return (
+                                <button
+                                  key={m.val}
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() =>
+                                    onChangePackConfig({ ...packConfig, level: m.val })
+                                  }
+                                  style={{ left: `${pct}%` }}
+                                  className={`absolute top-0 ${translate} whitespace-nowrap cursor-pointer disabled:cursor-not-allowed hover:text-emerald-600 dark:hover:text-emerald-400 ${
+                                    m.highlight
+                                      ? "font-bold text-emerald-600 dark:text-emerald-400"
+                                      : ""
+                                  }`}
+                                >
+                                  {tr(m.labelPt, m.labelEn)}
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
+                        <span className="inline-flex w-5 h-5 shrink-0 items-center justify-center mt-0.5">
+                          {packConfig.level !== 7 && (
+                            <ResetButton
+                              small
+                              disabled={disabled}
+                              onClick={() => onChangePackConfig({ ...packConfig, level: 7 })}
+                            />
+                          )}
+                        </span>
                       </div>
                     </div>
 
-                    {/* Speed bands with MB/s tooltips */}
+                    {/* Compression presets */}
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 pt-1">
                       {ZSTD_PRESET_BANDS.map((band) => {
                         const isBandActive =
@@ -740,130 +1271,315 @@ export function OutputTab({
                           (band.title === "10–11" && clampedZstdLevel >= 10 && clampedZstdLevel <= 11) ||
                           (band.title === "12–19" && clampedZstdLevel >= 12);
                         return (
-                          <HoverTooltip key={band.title} className="w-full" content={band.tip}>
+                          <HoverTooltip
+                            key={band.title}
+                            className="w-full"
+                            content={tr(band.tipPt, band.tipEn)}
+                          >
                             <button
                               type="button"
+                              disabled={disabled}
                               onClick={() =>
                                 onChangePackConfig({ ...packConfig, level: band.level })
                               }
-                              className={`w-full text-left px-2.5 py-2 rounded-lg border text-[11px] transition cursor-pointer ${
+                              className={`w-full text-left px-2.5 py-2 rounded-lg border text-[11px] transition cursor-pointer disabled:cursor-not-allowed ${
                                 isBandActive
                                   ? "border-emerald-500 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-semibold"
                                   : "border-slate-200 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-800/60"
                               }`}
                             >
-                              <div className="font-bold">{band.title} · {band.sub}</div>
-                              <div className="text-[10px] opacity-80">{band.speed}</div>
+                              <div className="font-bold">
+                                {band.title} · {tr(band.subPt, band.subEn)}
+                              </div>
                             </button>
                           </HoverTooltip>
                         );
                       })}
                     </div>
 
-                    <p className="text-xs text-slate-600 dark:text-zinc-400">
-                      <strong className="text-emerald-600 dark:text-emerald-400">
-                        Faixa ideal (4–9):
-                      </strong>{" "}
-                      use 4–6 para empacotar mais rápido grandes quantidades de dados e 7–9 para menor espaço mantendo ótima velocidade. Níveis acima de 11 são muito mais lentos com ganho diminuto.
-                    </p>
                   </div>
                 )}
 
                 {/* LZMA2 Slider 1..9 */}
                 {packConfig.format === "7z_lzma2" && (
-                  <div className="space-y-2.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4">
+                  <div className="space-y-2.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                       <span className="font-medium text-slate-700 dark:text-zinc-300 flex items-center gap-1.5">
-                        Nível de Compressão LZMA2
-                        <HoverTooltip content="Velocidades típicas no LZMA2: níveis 1–3 (~40–70 MB/s), níveis 4–6 (~18–35 MB/s) e níveis 7–9 (~5–15 MB/s, bem mais lento).">
+                        {tr("Nível de Compressão LZMA2", "LZMA2 Compression Level")}
+                        <HoverTooltip
+                          content={tr(
+                            "No LZMA2, 1–3 priorizam velocidade, 4–6 equilibram tamanho e tempo e 7–9 priorizam compressão.",
+                            "For LZMA2, 1–3 favor speed, 4–6 balance size and time, and 7–9 favor compression.",
+                          )}
+                        >
                           <HelpCircle className="w-4 h-4 text-slate-400 hover:text-violet-500 cursor-help" />
                         </HoverTooltip>
                       </span>
-                      <HoverTooltip content={getLzma2Speed(clampedLzma2Level)}>
+                      <HoverTooltip content={getLzma2Speed(clampedLzma2Level, isEn)}>
                         <span className="font-bold text-emerald-600 dark:text-emerald-400 cursor-help">
-                          Nível {clampedLzma2Level} · {getLzma2Speed(clampedLzma2Level)}
+                          {tr("Nível", "Level")} {clampedLzma2Level} ·{" "}
+                          {getLzma2Speed(clampedLzma2Level, isEn)}
                         </span>
                       </HoverTooltip>
                     </div>
-                    <input
-                      type="range"
-                      min={1}
-                      max={9}
-                      step={1}
-                      value={clampedLzma2Level}
-                      onChange={(e) =>
-                        onChangePackConfig({
-                          ...packConfig,
-                          level: Number(e.target.value),
-                        })
-                      }
-                      className="w-full accent-emerald-500 cursor-pointer"
-                    />
+                    <div className="flex items-center gap-1 min-h-5">
+                      <input
+                        type="range"
+                        disabled={disabled}
+                        min={1}
+                        max={9}
+                        step={1}
+                        value={clampedLzma2Level}
+                        onChange={(e) =>
+                          onChangePackConfig({
+                            ...packConfig,
+                            level: Number(e.target.value),
+                          })
+                        }
+                        className="flex-1 min-w-0 accent-emerald-500 cursor-pointer disabled:cursor-not-allowed"
+                      />
+                      <span className="inline-flex w-5 shrink-0">
+                        {packConfig.level !== 5 && (
+                          <ResetButton
+                            small
+                            disabled={disabled}
+                            onClick={() => onChangePackConfig({ ...packConfig, level: 5 })}
+                          />
+                        )}
+                      </span>
+                    </div>
                     <div className="flex justify-between text-xs text-slate-500 dark:text-zinc-400">
-                      <span>1–3 · ~40–70 MB/s</span>
-                      <span>5 · Padrão (~18–35 MB/s)</span>
-                      <span>7–9 · ~5–15 MB/s</span>
+                      <span>{tr("1–3 · Rápido", "1–3 · Fast")}</span>
+                      <span>{tr("5 · Padrão", "5 · Balanced")}</span>
+                      <span>{tr("7–9 · Compacto", "7–9 · Compact")}</span>
                     </div>
                   </div>
                 )}
               </div>
-            </div>
-          )}
 
-          {/* Password protection (always clickable) */}
-          <div className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-3">
-            <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-zinc-200 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={packConfig.encrypt}
-                onChange={(e) => handleToggleEncrypt(e.target.checked)}
-                className="w-4 h-4 accent-violet-500 cursor-pointer"
-              />
-              <Lock className="w-4 h-4 text-amber-500" />
-              Proteger pacote com senha
-            </label>
+              {/* 3) Threads de Compressão */}
+              <div
+                className={`space-y-3 rounded-xl border p-4 transition-colors ${
+                  isThreadRedWarning
+                    ? "border-red-500/50 bg-red-500/8 dark:bg-red-950/20"
+                    : "border-slate-200/80 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-zinc-950/40"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider border-l-2 pl-2 ${
+                      isThreadRedWarning
+                        ? "border-red-500 text-red-700 dark:text-red-300"
+                        : "border-violet-500 text-slate-700 dark:text-zinc-200"
+                    }`}
+                  >
+                    <Cpu className="w-3.5 h-3.5 shrink-0" />
+                    {tr("3) Threads de Compressão", "3) Compression Threads")}
+                    <HoverTooltip content={threadHoverWarning}>
+                      <HelpCircle
+                        className={`w-4 h-4 cursor-help ${
+                          isThreadRedWarning
+                            ? "text-red-500"
+                            : "text-slate-400 hover:text-violet-500"
+                        }`}
+                      />
+                    </HoverTooltip>
+                  </span>
 
-            {autoSwitchedTo7z && packConfig.encrypt && (
-              <div className="flex items-start gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3.5 py-2.5 text-xs text-violet-800 dark:text-violet-300">
-                <Info className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  O formato foi ajustado automaticamente para .7z (Zstandard) para habilitar senha AES-256.
-                </span>
-              </div>
-            )}
+                  <HoverTooltip content={threadHoverWarning}>
+                    <div className="flex items-center gap-2 cursor-help">
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                          isThreadRedWarning
+                            ? "bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/40"
+                            : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+                        }`}
+                      >
+                        {activeAdvancedThreads} / {systemThreads}{" "}
+                        {tr("threads", "threads")}
+                      </span>
+                      <span
+                        className={`text-xs font-semibold ${
+                          isThreadRedWarning
+                            ? "text-red-600 dark:text-red-400"
+                            : "text-slate-600 dark:text-zinc-400"
+                        }`}
+                      >
+                        {threadZone === "low"
+                          ? tr("Muito baixo · Lento", "Too low · Slow")
+                          : threadZone === "high"
+                            ? tr("Muito alto · Pode deixar lento", "Too high · May lag PC")
+                            : tr("Fluido / Equilibrado", "Balanced / Smooth")}
+                      </span>
+                    </div>
+                  </HoverTooltip>
+                </div>
 
-            {packConfig.encrypt && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-2xl">
-                <input
-                  type="password"
-                  value={packConfig.password}
-                  onChange={(e) =>
-                    onChangePackConfig({ ...packConfig, password: e.target.value })
-                  }
-                  placeholder="Digite a senha do pacote"
-                  className="rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2 text-sm outline-none focus:border-violet-500"
-                />
-                <input
-                  type="password"
-                  value={packConfig.passwordConfirm}
-                  onChange={(e) =>
-                    onChangePackConfig({
-                      ...packConfig,
-                      passwordConfirm: e.target.value,
-                    })
-                  }
-                  placeholder="Confirme a senha"
-                  className="rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2 text-sm outline-none focus:border-violet-500"
-                />
-                {passwordsMismatch && (
-                  <p className="sm:col-span-2 text-xs text-red-600 dark:text-red-400">
-                    As senhas digitadas não coincidem.
+                {threadThresholds.max > 1 ? (
+                  <div className="space-y-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-3.5">
+                    {/* Visual zone track + range slider */}
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={disabled || activeAdvancedThreads <= 1}
+                        onClick={() =>
+                          onChangePackConfig({
+                            ...packConfig,
+                            threads: Math.max(1, activeAdvancedThreads - 1),
+                          })
+                        }
+                        title={tr("Diminuir threads", "Decrease threads")}
+                        className="p-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+
+                      <div className="flex-1 flex items-center">
+                        {(() => {
+                          const span = threadThresholds.max - 1;
+                          const rawLowPct =
+                            threadThresholds.lowRedMax > 0
+                              ? Math.max(4, ((threadThresholds.lowRedMax - 0.5) / span) * 100)
+                              : 0;
+                          const rawHighPct =
+                            threadThresholds.highRedMin <= threadThresholds.max
+                              ? Math.min(96, ((threadThresholds.highRedMin - 1.5) / span) * 100)
+                              : 100;
+                          const safeEndPct = Math.min(100, Math.max(rawLowPct + 10, rawHighPct));
+                          const trackBackground = `linear-gradient(to right, ${
+                            rawLowPct > 0
+                              ? `rgba(239,68,68,0.5) 0%, rgba(239,68,68,0.5) ${rawLowPct}%, `
+                              : ""
+                          }rgba(16,185,129,0.6) ${rawLowPct}%, rgba(16,185,129,0.6) ${safeEndPct}%${
+                            safeEndPct < 100
+                              ? `, rgba(239,68,68,0.5) ${safeEndPct}%, rgba(239,68,68,0.5) 100%`
+                              : ""
+                          })`;
+
+                          return (
+                            <HoverTooltip className="w-full" content={threadHoverWarning}>
+                              <input
+                                type="range"
+                                disabled={disabled}
+                                min={1}
+                                max={threadThresholds.max}
+                                step={1}
+                                value={activeAdvancedThreads}
+                                onChange={(e) =>
+                                  onChangePackConfig({
+                                    ...packConfig,
+                                    threads: Number(e.target.value),
+                                  })
+                                }
+                                style={{
+                                  background: trackBackground,
+                                  ["--thumb-color" as string]: isThreadRedWarning
+                                    ? "#dc2626"
+                                    : "#00c29e",
+                                }}
+                                className="range-zone-slider w-full cursor-pointer disabled:cursor-not-allowed"
+                              />
+                            </HoverTooltip>
+                          );
+                        })()}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={disabled || activeAdvancedThreads >= threadThresholds.max}
+                        onClick={() =>
+                          onChangePackConfig({
+                            ...packConfig,
+                            threads: Math.min(threadThresholds.max, activeAdvancedThreads + 1),
+                          })
+                        }
+                        title={tr("Aumentar threads", "Increase threads")}
+                        className="p-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="inline-flex w-5 shrink-0">
+                        {packConfig.threads != null && (
+                          <ResetButton
+                            small
+                            disabled={disabled}
+                            onClick={() => onChangePackConfig({ ...packConfig, threads: null })}
+                          />
+                        )}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                      <span>
+                        {tr(
+                          `Mín: 1 · Máx seguro para fluidez: ${threadThresholds.max} de ${systemThreads}`,
+                          `Min: 1 · Fluidity cap: ${threadThresholds.max} of ${systemThreads}`,
+                        )}
+                      </span>
+                      {activeAdvancedThreads !== threadThresholds.recommended && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() =>
+                            onChangePackConfig({
+                              ...packConfig,
+                              threads: threadThresholds.recommended,
+                            })
+                          }
+                          className="font-semibold text-violet-600 dark:text-violet-400 hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {tr(
+                            `Usar recomendado (${threadThresholds.recommended})`,
+                            `Use recommended (${threadThresholds.recommended})`,
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-600 dark:text-zinc-400">
+                    {tr(
+                      `Seu sistema possui ${systemThreads} thread(s); 1 thread será usada para manter a fluidez.`,
+                      `Your system has ${systemThreads} thread(s); 1 thread will be used to maintain responsiveness.`,
+                    )}
+                  </p>
+                )}
+
+                {threadZone === "low" && (
+                  <p className="text-xs font-medium text-red-600 dark:text-red-400 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    {tr(
+                      "Poucas threads selecionadas: a compactação ficará bem mais lenta neste processador.",
+                      "Too few threads selected: archiving will run significantly slower on this processor.",
+                    )}
+                  </p>
+                )}
+                {threadZone === "high" && (
+                  <p className="text-xs font-medium text-red-600 dark:text-red-400 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    {tr(
+                      "Muitas threads selecionadas: pode sobrecarregar o PC e deixar outras tarefas lentas.",
+                      "Very high thread count: may overload your PC and slow down other tasks.",
+                    )}
                   </p>
                 )}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </section>
+      )}
+
+      {customOutput && perFileModalOpen && (
+        <PerFileOutputEditorModal
+          onClose={() => setPerFileModalOpen(false)}
+          files={files}
+          mediaConfig={mediaConfig}
+          packConfig={packConfig}
+          config={outputAdvancedConfig}
+          onChange={onChangeOutputAdvancedConfig}
+          plan={outputPlan}
+          disabled={disabled}
+        />
       )}
     </div>
   );

@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "resources": {
+      "binaries/7z.dll": "7z.dll"
+    },
+    "windows": {
+      "nsis": {
+        "languages": ["PortugueseBR", "English"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "windows/hooks.nsh"
+      }
+    }
+  }
+}

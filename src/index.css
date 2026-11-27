@@ -1,6 +1,53 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+html:not(:has(.app-workspace)) {
+  scrollbar-gutter: stable both-edges;
+}
+
+.tab-scroll {
+  overflow-y: scroll;
+}
+
+@supports (scrollbar-gutter: stable both-edges) {
+  .tab-scroll {
+    overflow-y: auto;
+    scrollbar-gutter: stable both-edges;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .advanced-appear {
+    animation: advanced-appear 120ms ease-out;
+  }
+
+  @keyframes advanced-appear {
+    from {
+      opacity: 0;
+    }
+  }
+
+  .vbr-stepper:not(:focus-within) button:enabled .vbr-stepper-chevron {
+    animation: vbr-arrow-hint 900ms ease-in-out 2;
+  }
+
+  @keyframes vbr-arrow-hint {
+    50% {
+      opacity: 0.55;
+    }
+  }
+}
+
+.vbr-stepper-input {
+  appearance: textfield;
+}
+
+.vbr-stepper-input::-webkit-inner-spin-button,
+.vbr-stepper-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
 @theme {
   /* Verde-água oficial da logo OmegaCompress (#00C29E) */
   --color-emerald-50: #effefa;
@@ -14,6 +61,13 @@
   --color-emerald-800: #04705d;
   --color-emerald-900: #085c4d;
   --color-emerald-950: #00382f;
+
+  /* Cinza bem claro confortável para o Modo Claro (sem branco ofuscante #ffffff) */
+  --color-paper: #eceff4;
+  --color-slate-50: #e2e6ee;
+  --color-slate-100: #d8dde7;
+  --color-slate-200: #c5ccd9;
+  --color-slate-300: #adb6c7;
 
   /* Cinza bem escuro confortável para o Modo Escuro (sem fundo preto #09090b) */
   --color-zinc-50: #f9fafc;
@@ -35,4 +89,86 @@
 
 :root.dark {
   color-scheme: dark;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid #10b981;
+  outline-offset: 2px;
+}
+
+/* Range slider with zone gradient rendered directly on the input track */
+.range-zone-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 0.5rem;
+  border-radius: 9999px;
+  outline: none;
+}
+
+.range-zone-slider::-webkit-slider-runnable-track {
+  height: 0.5rem;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+.range-zone-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 1rem;
+  height: 1rem;
+  margin-top: -0.25rem;
+  border-radius: 9999px;
+  background-color: var(--thumb-color, #00c29e);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 120ms ease;
+}
+
+.range-zone-slider:not(:disabled)::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}
+
+.range-zone-slider:focus-visible {
+  outline: 2px solid var(--color-emerald-500);
+  outline-offset: 4px;
+}
+
+/* Animate native select pickers in WebView2 while preserving native keyboard input. */
+@supports (appearance: base-select) {
+  select:not([multiple]):not([size]), select::picker(select) {
+    appearance: base-select;
+  }
+  select:not([multiple]):not([size]) {
+    --picker-shift: -0.35rem;
+    --picker-origin: top center;
+  }
+  select[data-drop-up="true"]:not([multiple]):not([size]) {
+    --picker-shift: 0.35rem;
+    --picker-origin: bottom center;
+  }
+  select::picker(select) {
+    color: inherit;
+    background: var(--color-paper);
+    border: 1px solid var(--color-slate-300);
+    border-radius: .55rem;
+    max-height: min(18rem, 45vh);
+    overflow-y: auto;
+    opacity: 0;
+    transform-origin: var(--picker-origin, top center);
+    transform: translateY(var(--picker-shift, -0.35rem)) scaleY(0.96);
+    transition: opacity 150ms ease-out, transform 150ms ease-out, display 150ms allow-discrete, overlay 150ms allow-discrete;
+  }
+  .dark select::picker(select) { background: var(--color-zinc-900); border-color: var(--color-zinc-700); }
+  select:open::picker(select) { opacity: 1; transform: translateY(0) scaleY(1); }
+  @starting-style {
+    select:open::picker(select) { opacity: 0; transform: translateY(var(--picker-shift, -0.35rem)) scaleY(0.96); }
+  }
+  select option { padding: .35rem .55rem; }
+  @media (prefers-reduced-motion: reduce) {
+    select::picker(select) { transition: none; }
+  }
 }

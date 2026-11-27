@@ -1,11 +1,27 @@
 #![allow(dead_code)]
 
 use std::path::Path;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use tokio::sync::oneshot;
 
 use serde::{Deserialize, Serialize};
-use tauri_plugin_shell::ShellExt;
 
 use crate::media::MediaError;
+
+fn active_probes() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<String, oneshot::Sender<()>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[tauri::command]
+pub fn cancel_file_probe(request_id: String) {
+    if let Ok(mut probes) = active_probes().lock() {
+        if let Some(cancel) = probes.remove(&request_id) {
+            let _ = cancel.send(());
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Category {
@@ -42,6 +58,7 @@ impl ScaleClass {
 pub enum ScaleMode {
     Original,
     MaxClass(ScaleClass),
+    MaxPixels(u32),
     StepDown,
 }
 
@@ -50,6 +67,7 @@ pub enum ScaleMode {
 pub enum OutputContainer {
     Mp4,
     Mkv,
+    Webm,
 }
 
 impl OutputContainer {
@@ -57,11 +75,12 @@ impl OutputContainer {
         match self {
             Self::Mp4 => "mp4",
             Self::Mkv => "mkv",
+            Self::Webm => "webm",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamInfo {
     pub index: u32,
     pub codec_type: String,
@@ -76,6 +95,27 @@ pub struct StreamInfo {
     pub nb_frames: Option<u64>,
     #[serde(default)]
     pub pix_fmt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_transfer: Option<String>,
+    #[serde(default)]
+    pub attachment_bytes: u64,
+    #[serde(default)]
+    pub nominal_fps: Option<f64>,
+    #[serde(default)]
+    pub attachment_name: Option<String>,
+    #[serde(default)]
+    pub attachment_mime: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TileGridInfo {
+    pub width: u32,
+    pub height: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub tile_streams: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +127,10 @@ pub struct MediaInfo {
     pub bit_rate: Option<u64>,
     pub streams: Vec<StreamInfo>,
     pub chapters: usize,
+    #[serde(default)]
+    pub tile_grid: Option<TileGridInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avif_density: Option<super::avif_density::AvifDensity>,
 }
 
 impl MediaInfo {
@@ -100,11 +144,56 @@ impl MediaInfo {
     }
 
     /// Returns the primary non-attached video stream, if any.
+    /// For multi-stream image containers (such as HEIC tile grids or animated AVIF with preview tracks),
+    /// prefers the stream with the largest resolution and frame count.
     pub fn primary_video_stream(&self) -> Option<&StreamInfo> {
-        self.streams
+        let mut best: Option<&StreamInfo> = None;
+        let mut best_key = (0u64, 0u64);
+        for s in self
+            .streams
             .iter()
-            .find(|s| s.codec_type.eq_ignore_ascii_case("video") && !s.attached_pic)
+            .filter(|s| s.codec_type.eq_ignore_ascii_case("video") && !s.attached_pic)
+        {
+            let area = u64::from(s.width.unwrap_or(0)) * u64::from(s.height.unwrap_or(0));
+            let frames = s.nb_frames.unwrap_or(1).max(1);
+            let key = (area, frames);
+            if best.is_none() || key > best_key {
+                best = Some(s);
+                best_key = key;
+            }
+        }
+        best
     }
+
+    /// Returns the effective spatial dimensions for static image conversion,
+    /// preferring reconstructed `Tile Grid` dimensions over individual tile streams.
+    pub fn effective_image_dimensions(&self) -> Option<(u32, u32)> {
+        self.tile_grid
+            .as_ref()
+            .map(|g| (g.width, g.height))
+            .or_else(|| {
+                self.primary_video_stream()
+                    .and_then(|s| Some((s.width?, s.height?)))
+            })
+    }
+}
+
+/// If `info` is an animated `.avif` file (having a non-attached video stream with `nb_frames > 1`),
+/// returns the `0:v:{ordinal}` index of the animated video stream.
+pub fn animated_avif_stream_ordinal(info: &MediaInfo) -> Option<usize> {
+    let is_avif = Path::new(&info.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("avif"));
+    if !is_avif {
+        return None;
+    }
+    info.streams
+        .iter()
+        .filter(|s| s.codec_type.eq_ignore_ascii_case("video") && !s.attached_pic)
+        .enumerate()
+        .find(|(_, s)| s.nb_frames.unwrap_or(1) > 1)
+        .map(|(ord, _)| ord)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,6 +207,8 @@ pub struct ProbeResult {
 struct RawFfprobeOutput {
     #[serde(default)]
     streams: Vec<RawStream>,
+    #[serde(default)]
+    stream_groups: Vec<serde_json::Value>,
     #[serde(default)]
     chapters: Vec<serde_json::Value>,
     format: Option<RawFormat>,
@@ -146,7 +237,16 @@ struct RawStream {
     nb_frames: Option<serde_json::Value>,
     duration: Option<serde_json::Value>,
     pix_fmt: Option<String>,
+    color_transfer: Option<String>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+
     disposition: Option<RawDisposition>,
+    #[serde(default)]
+    side_data_list: Vec<serde_json::Value>,
+    extradata_size: Option<u64>,
+    #[serde(default)]
+    tags: std::collections::HashMap<String,String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +294,28 @@ fn parse_bool_flag(v: Option<&serde_json::Value>) -> bool {
     }
 }
 
+fn parse_frame_rate(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let fps = if let Some((num_s, den_s)) = s.split_once('/') {
+        let num = num_s.trim().parse::<f64>().ok()?;
+        let den = den_s.trim().parse::<f64>().ok()?;
+        if den <= 0.0 || num <= 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    if fps.is_finite() && fps > 0.0 {
+        Some((fps * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
 /// Pure parser from `ffprobe -v quiet -print_format json -show_format -show_streams -show_chapters` output.
 pub fn parse_ffprobe_json(path: &str, json: &str) -> Result<MediaInfo, MediaError> {
     let raw: RawFfprobeOutput = serde_json::from_str(json)?;
@@ -231,12 +353,22 @@ pub fn parse_ffprobe_json(path: &str, json: &str) -> Result<MediaInfo, MediaErro
             }
         }
 
+        let fps = parse_frame_rate(rs.avg_frame_rate.as_deref()).or_else(|| {
+            let frames = parse_opt_u64(rs.nb_frames.as_ref())?;
+            let duration = parse_opt_f64(rs.duration.as_ref()).or(format_duration)?;
+            (frames > 1 && duration > 0.0).then_some(frames as f64 / duration)
+        });
+
+        // FFmpeg autorotates before applying our scale filter.
+        let quarter_turn = rs.side_data_list.iter().filter_map(|s| s.get("rotation")?.as_i64())
+            .any(|angle| angle.rem_euclid(180) == 90);
+        let (width, height) = if quarter_turn { (rs.height, rs.width) } else { (rs.width, rs.height) };
         streams.push(StreamInfo {
             index: rs.index.unwrap_or(pos as u32),
             codec_type: rs.codec_type.unwrap_or_default(),
             codec_name: rs.codec_name,
-            width: rs.width,
-            height: rs.height,
+            width,
+            height,
             field_order: rs.field_order,
             bit_rate: parse_opt_u64(rs.bit_rate.as_ref()),
             channels: rs.channels,
@@ -244,8 +376,55 @@ pub fn parse_ffprobe_json(path: &str, json: &str) -> Result<MediaInfo, MediaErro
             attached_pic,
             nb_frames: parse_opt_u64(rs.nb_frames.as_ref()),
             pix_fmt: rs.pix_fmt,
+            color_transfer: rs.color_transfer,
+            attachment_bytes: rs.extradata_size.unwrap_or(0),
+            nominal_fps: parse_frame_rate(rs.r_frame_rate.as_deref()),
+            attachment_name: rs.tags.get("filename").cloned(),
+            attachment_mime: rs.tags.get("mimetype").cloned(),
+            fps,
         });
     }
+
+    let tile_grid = raw.stream_groups.iter().find_map(|group| {
+        if group.get("type").and_then(|v| v.as_str()) != Some("Tile Grid") {
+            return None;
+        }
+        let comp = group.get("components")?.as_array()?.first()?;
+        let width = comp.get("width")?.as_u64()? as u32;
+        let height = comp.get("height")?.as_u64()? as u32;
+        let coded_width = comp.get("coded_width")?.as_u64()? as u32;
+        let coded_height = comp.get("coded_height")?.as_u64()? as u32;
+        let subs = comp.get("subcomponents")?.as_array()?;
+        if width == 0 || height == 0 || coded_width == 0 || coded_height == 0 || subs.is_empty() {
+            return None;
+        }
+        let mut ordered: Vec<(u64, u64, u32)> = subs
+            .iter()
+            .filter_map(|sub| {
+                let idx = sub.get("stream_index")?.as_u64()? as u32;
+                let x = sub
+                    .get("tile_horizontal_offset")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let y = sub
+                    .get("tile_vertical_offset")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                Some((y, x, idx))
+            })
+            .collect();
+        if ordered.len() != subs.len() {
+            return None;
+        }
+        ordered.sort_by_key(|(y, x, _)| (*y, *x));
+        Some(TileGridInfo {
+            width,
+            height,
+            coded_width,
+            coded_height,
+            tile_streams: ordered.into_iter().map(|(_, _, idx)| idx).collect(),
+        })
+    });
 
     let duration_s = format_duration.or(max_stream_duration);
 
@@ -257,6 +436,8 @@ pub fn parse_ffprobe_json(path: &str, json: &str) -> Result<MediaInfo, MediaErro
         bit_rate: format_bit_rate,
         streams,
         chapters: raw.chapters.len(),
+        tile_grid,
+        avif_density: None,
     })
 }
 
@@ -303,19 +484,131 @@ fn is_image_format_name(format_name: &str) -> bool {
         })
 }
 
+/// Fallback category classification from the file extension when stream metadata is unavailable
+/// or incomplete.
+pub fn classify_by_extension(path: &str) -> Category {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "avif" | "bmp" | "gif" | "tif" | "tiff" | "heic"
+        | "heif" | "jxl" | "ico" => Category::Image,
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" | "wmv" | "flv" | "mpeg" | "mpg"
+        | "ts" | "mts" | "m2ts" | "3gp" | "ogv" => Category::Video,
+        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "alac"
+        | "ape" | "ac3" => Category::Audio,
+        _ => Category::Other,
+    }
+}
+
+fn is_known_document_or_text_extension(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "log"
+            | "nfo"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "sh"
+            | "py"
+            | "js"
+            | "jsx"
+            | "tsx"
+            | "rs"
+            | "toml"
+            | "html"
+            | "htm"
+            | "css"
+            | "sql"
+            | "srt"
+            | "ass"
+            | "ssa"
+            | "vtt"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "rtf"
+            | "svg"
+    )
+}
+
+fn is_pseudo_video_or_text_format(format_name: &str, streams: &[StreamInfo]) -> bool {
+    let has_pseudo_fmt = format_name
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .any(|token| {
+            matches!(
+                token.as_str(),
+                "tty" | "ansi" | "bin" | "xbin" | "adf" | "idf" | "data" | "lavfi"
+            )
+        });
+    if has_pseudo_fmt {
+        return true;
+    }
+
+    let non_attached_videos: Vec<&StreamInfo> = streams
+        .iter()
+        .filter(|s| s.codec_type.eq_ignore_ascii_case("video") && !s.attached_pic)
+        .collect();
+
+    !non_attached_videos.is_empty()
+        && non_attached_videos.iter().all(|s| {
+            s.codec_name
+                .as_deref()
+                .map(|c| c.trim().to_ascii_lowercase())
+                .is_some_and(|c| matches!(c.as_str(), "ansi" | "bin_data" | "text" | "bintext" | "xbin"))
+        })
+}
+
 /// Spec 4.1 category classification:
+/// - Document / plain-text extensions and `tty`/`ansi` pseudo-video streams: `Other`.
 /// - Image: recognized by `format_name` (`image2`, `png_pipe`, `jpeg_pipe`, `webp_pipe`, ...) or
 ///   single-frame video stream without audio.
 /// - Video: non-`attached_pic` video stream with duration > 0.
 /// - Audio: audio stream(s) only (embedded `attached_pic` cover art does not turn audio into video).
-/// - Other: everything else.
+/// - Other: falls back to `classify_by_extension(&info.path)`.
 pub fn classify(info: &MediaInfo) -> Category {
+    if is_known_document_or_text_extension(&info.path) {
+        return Category::Other;
+    }
+
+    if is_pseudo_video_or_text_format(&info.format_name, &info.streams) {
+        return Category::Other;
+    }
+
     let has_audio = info
         .streams
         .iter()
         .any(|s| s.codec_type.eq_ignore_ascii_case("audio"));
 
-    if !has_audio && is_image_format_name(&info.format_name) {
+    if !has_audio && (is_image_format_name(&info.format_name) || animated_avif_stream_ordinal(info).is_some()) {
         return Category::Image;
     }
 
@@ -333,14 +626,14 @@ pub fn classify(info: &MediaInfo) -> Category {
         if info.duration_s.unwrap_or(0.0) > 0.0 {
             return Category::Video;
         }
-        return Category::Other;
+        return classify_by_extension(&info.path);
     }
 
     if has_audio {
         return Category::Audio;
     }
 
-    Category::Other
+    classify_by_extension(&info.path)
 }
 
 /// Spec 4.3 rule 2:
@@ -356,13 +649,18 @@ pub fn is_interlaced(field_order: Option<&str>) -> bool {
     )
 }
 
-fn scale_to_long_side(w: u32, h: u32, target_long: u32) -> Option<(u32, u32)> {
+fn scale_to_long_side(
+    w: u32,
+    h: u32,
+    target_long: u32,
+    allow_upscale: bool,
+) -> Option<(u32, u32)> {
     if w == 0 || h == 0 || target_long < 2 {
         return None;
     }
     let long = w.max(h);
     let short = w.min(h);
-    if target_long >= long {
+    if !allow_upscale && target_long >= long {
         return None;
     }
 
@@ -372,7 +670,7 @@ fn scale_to_long_side(w: u32, h: u32, target_long: u32) -> Option<(u32, u32)> {
     if target_short < 2 {
         target_short = 2;
     }
-    if target_short > short {
+    if !allow_upscale && target_short > short {
         target_short = ((short / 2) * 2).max(2);
     }
 
@@ -382,7 +680,9 @@ fn scale_to_long_side(w: u32, h: u32, target_long: u32) -> Option<(u32, u32)> {
         (target_short, target_long)
     };
 
-    if new_w >= w && new_h >= h {
+    if new_w == w && new_h == h {
+        None
+    } else if !allow_upscale && new_w >= w && new_h >= h {
         None
     } else {
         Some((new_w, new_h))
@@ -391,22 +691,41 @@ fn scale_to_long_side(w: u32, h: u32, target_long: u32) -> Option<(u32, u32)> {
 
 /// Spec 4.3 scale calculation:
 /// - Classes measured by long side: 3840 / 2560 / 1920 / 1600 / 1280 / 960.
-/// - Never upscales.
-/// - Always outputs even dimensions (4:2:0 requirement), preserving aspect ratio and portrait orientation.
+/// - Never upscales unless `scale_target_with_upscale(..., true)` is used.
+/// - Fixed classes and step-down use even dimensions for video. The image ceiling
+///   uses the exact maximum side and rounds the other side to the nearest pixel.
 /// - `StepDown`: maps nearest tier down 1 step; below 720p stays unchanged (`None`).
 pub fn scale_target(w: u32, h: u32, mode: ScaleMode) -> Option<(u32, u32)> {
+    scale_target_with_upscale(w, h, mode, false)
+}
+
+pub fn scale_target_with_upscale(
+    w: u32,
+    h: u32,
+    mode: ScaleMode,
+    allow_upscale: bool,
+) -> Option<(u32, u32)> {
     if w == 0 || h == 0 {
         return None;
     }
     let long = w.max(h);
     match mode {
         ScaleMode::Original => None,
+        ScaleMode::MaxPixels(max) => {
+            if !(64..=8192).contains(&max) || long <= max {
+                return None;
+            }
+            let short = (u64::from(w.min(h)) * u64::from(max) + u64::from(long) / 2)
+                / u64::from(long);
+            let short = (short as u32).max(1);
+            Some(if w >= h { (max, short) } else { (short, max) })
+        }
         ScaleMode::MaxClass(class) => {
             let max_long = class.long_side();
-            if long <= max_long {
+            if (!allow_upscale && long <= max_long) || long == max_long {
                 None
             } else {
-                scale_to_long_side(w, h, max_long)
+                scale_to_long_side(w, h, max_long, allow_upscale)
             }
         }
         ScaleMode::StepDown => {
@@ -430,7 +749,7 @@ pub fn scale_target(w: u32, h: u32, mode: ScaleMode) -> Option<(u32, u32)> {
             } else {
                 return None;
             };
-            scale_to_long_side(w, h, target_long)
+            scale_to_long_side(w, h, target_long, false)
         }
     }
 }
@@ -438,26 +757,12 @@ pub fn scale_target(w: u32, h: u32, mode: ScaleMode) -> Option<(u32, u32)> {
 /// Spec 4.3 rule 8:
 /// Checks if `MediaInfo` has bitmap subtitles (PGS/VobSub/DVB/XSUB) or attachment streams.
 pub fn has_bitmap_subs_or_attachments(info: &MediaInfo) -> bool {
-    info.streams.iter().any(|s| {
-        if s.codec_type.eq_ignore_ascii_case("attachment") {
-            return true;
-        }
-        if s.codec_type.eq_ignore_ascii_case("subtitle") {
-            if let Some(codec) = s.codec_name.as_deref() {
-                return matches!(
-                    codec.to_ascii_lowercase().as_str(),
-                    "hdmv_pgs_subtitle"
-                        | "pgssub"
-                        | "dvd_subtitle"
-                        | "dvdsub"
-                        | "dvb_subtitle"
-                        | "dvbsub"
-                        | "xsub"
-                );
-            }
-        }
-        false
-    })
+    info.streams.iter().any(|s| s.codec_type == "attachment" || is_bitmap_subtitle(s))
+}
+
+pub fn is_bitmap_subtitle(stream: &StreamInfo) -> bool {
+    stream.codec_type == "subtitle" && matches!(stream.codec_name.as_deref(),
+        Some("hdmv_pgs_subtitle" | "pgssub" | "dvd_subtitle" | "dvdsub" | "dvb_subtitle" | "dvbsub" | "xsub"))
 }
 
 /// Spec 4.3 rule 8:
@@ -474,46 +779,491 @@ pub fn output_container(src_ext: &str, has_bitmap_subs_or_attachments: bool) -> 
     }
 }
 
-#[tauri::command]
-pub async fn probe_file(app: tauri::AppHandle, path: String) -> Result<ProbeResult, MediaError> {
-    let file_meta = tokio::fs::metadata(&path).await?;
+fn fallback_probe_result(path: &str, size_bytes: u64, category: Category) -> ProbeResult {
+    ProbeResult {
+        info: MediaInfo {
+            path: Path::new(path).to_string_lossy().into_owned(),
+            size_bytes,
+            format_name: String::new(),
+            duration_s: None,
+            bit_rate: None,
+            streams: Vec::new(),
+            chapters: 0,
+            tile_grid: None,
+            avif_density: None,
+        },
+        category,
+    }
+}
 
-    let output = app
-        .shell()
-        .sidecar("ffprobe")
-        .map_err(|e| MediaError::Sidecar(e.to_string()))?
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            "-show_chapters",
-            &path,
-        ])
-        .output()
-        .await
-        .map_err(|e| MediaError::Execution(e.to_string()))?;
+#[tauri::command]
+pub async fn probe_file(_app: tauri::AppHandle, path: String, request_id: Option<String>) -> Result<ProbeResult, MediaError> {
+    let file_meta = tokio::fs::metadata(&path).await?;
+    let ext_cat = classify_by_extension(&path);
+    let extension = Path::new(&path).extension().and_then(|value| value.to_str())
+        .unwrap_or_default().to_ascii_lowercase();
+    if cfg!(feature = "public-edition") && matches!(extension.as_str(), "heic" | "heif" | "hif" | "heics" | "heifs" | "hevc" | "h265") {
+        return Ok(fallback_probe_result(&path, file_meta.len(), Category::Other));
+    }
+    if matches!(extension.as_str(), "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" |
+        "odt" | "ods" | "odp" | "txt" | "csv" | "md" | "rtf" | "svg") {
+        return Ok(fallback_probe_result(&path, file_meta.len(), Category::Other));
+    }
+
+    let ffprobe_bin = match crate::media::resolve_media_sidecar("ffprobe") {
+        Ok(bin) => bin,
+        Err(err) => {
+            if ext_cat != Category::Other {
+                return Ok(fallback_probe_result(&path, file_meta.len(), ext_cat));
+            }
+            return Err(err);
+        }
+    };
+
+    let mut cmd = tokio::process::Command::new(&ffprobe_bin);
+    crate::media::configure_tokio_no_window(&mut cmd);
+    cmd.kill_on_drop(true).args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-show_stream_groups",
+        "-show_chapters",
+        &path,
+    ]);
+
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output());
+    let response = if let Some(id) = request_id {
+        let (cancel, receiver) = oneshot::channel();
+        active_probes().lock().map_err(|_| MediaError::Execution("Probe registry unavailable".into()))?
+            .insert(id.clone(), cancel);
+        let response = tokio::select! {
+            result = probe => result,
+            _ = receiver => return Err(MediaError::Execution("File analysis cancelled".into())),
+        };
+        if let Ok(mut probes) = active_probes().lock() {
+            probes.remove(&id);
+        }
+        response
+    } else {
+        probe.await
+    };
+    let output = match response
+        .map_err(|_| MediaError::Execution("ffprobe timed out".into()))? {
+        Ok(out) => out,
+        Err(err) => {
+            if ext_cat != Category::Other {
+                return Ok(fallback_probe_result(&path, file_meta.len(), ext_cat));
+            }
+            return Err(MediaError::Execution(err.to_string()));
+        }
+    };
 
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        crate::error_log::append_entry(
+            "WARN",
+            "media::probe",
+            Some(&path),
+            Some(&format!("ffprobe -v quiet -print_format json ... \"{path}\"")),
+            &format!("ffprobe retornou {:?}: {}", output.status.code(), stderr.trim()),
+        );
+        if ext_cat != Category::Other {
+            return Ok(fallback_probe_result(&path, file_meta.len(), ext_cat));
+        }
         return Err(MediaError::FfprobeFailed {
             code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stderr,
         });
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut info = parse_ffprobe_json(&path, &stdout)?;
+    let mut info = match parse_ffprobe_json(&path, &stdout) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if ext_cat != Category::Other {
+                return Ok(fallback_probe_result(&path, file_meta.len(), ext_cat));
+            }
+            return Err(err);
+        }
+    };
     if info.size_bytes == 0 {
         info.size_bytes = file_meta.len();
     }
     if info.path.is_empty() {
         info.path = Path::new(&path).to_string_lossy().into_owned();
     }
-    let category = classify(&info);
+    enrich_webp_probe_info(&mut info);
+    let category = if cfg!(feature = "public-edition")
+        && info.streams.iter().any(|stream| stream.codec_name.as_deref() == Some("hevc"))
+    {
+        Category::Other
+    } else {
+        classify(&info)
+    };
+    if category == Category::Image && extension == "avif" {
+        info.avif_density = super::avif_density::assess(&info, &stdout).await;
+    }
+    if category == Category::Video {
+        if let Some(stream) = info.streams.iter_mut().find(|s| s.codec_type == "video" && !s.attached_pic && s.fps.is_none()) {
+            // r_frame_rate can describe the timestamp grid (e.g. 120 Hz for 24 fps).
+            // Read timestamps without decoding, bounded even on long VFR recordings.
+            let mut sample = tokio::process::Command::new(&ffprobe_bin);
+            crate::media::configure_tokio_no_window(&mut sample);
+            sample.kill_on_drop(true).args(["-v", "error", "-select_streams", &stream.index.to_string(),
+                "-read_intervals", "%+#120", "-show_entries", "packet=pts_time", "-of", "csv=p=0", &path]);
+            if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(2), sample.output()).await {
+                let mut times: Vec<f64> = String::from_utf8_lossy(&out.stdout).lines()
+                    .filter_map(|line| line.split(',').next()?.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite()).collect();
+                times.sort_by(f64::total_cmp);
+                times.dedup();
+                if times.len() >= 2 {
+                    stream.fps = Some((times.len()-1) as f64 / (times[times.len()-1] - times[0]));
+                }
+            }
+        }
+    }
 
     Ok(ProbeResult { info, category })
+}
+
+fn read_u24_le(bytes: &[u8], offset: usize) -> u32 {
+    if offset + 3 > bytes.len() {
+        return 0;
+    }
+    (bytes[offset] as u32)
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+}
+
+/// Inspects a WebP RIFF container for `VP8X` canvas dimensions and `ANMF` animation frames.
+/// Returns `Some((width, height, frame_count, duration_s))`.
+pub fn inspect_webp_riff(path: &Path) -> Option<(u32, u32, u64, Option<f64>)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut frame_count = 0u64;
+    let mut total_dur_ms = 0u64;
+    let mut pos = 12usize;
+
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload = pos + 8;
+        if payload + sz > bytes.len() {
+            break;
+        }
+        if fourcc == b"VP8X" && sz >= 10 {
+            width = 1 + read_u24_le(&bytes, payload + 4);
+            height = 1 + read_u24_le(&bytes, payload + 7);
+        } else if fourcc == b"ANMF" && sz > 16 {
+            frame_count += 1;
+            let dur = read_u24_le(&bytes, payload + 12) as u64;
+            total_dur_ms += if dur == 0 { 40 } else { dur };
+        }
+        pos = payload + sz + (sz % 2);
+    }
+
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let frames = frame_count.max(1);
+    let dur_s = if frame_count > 1 && total_dur_ms > 0 {
+        Some((total_dur_ms as f64) / 1000.0)
+    } else {
+        None
+    };
+    Some((width, height, frames, dur_s))
+}
+
+pub fn is_animated_webp_file(path: &Path) -> bool {
+    let is_webp_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
+    if !is_webp_ext {
+        return false;
+    }
+    inspect_webp_riff(path).is_some_and(|(_, _, frames, _)| frames > 1)
+}
+
+/// Extracts `ANMF` frames from an animated WebP file as standalone `.webp` files in `out_dir`.
+/// Returns `Some((frame_paths, fps))` when 2+ frames are extracted.
+pub fn extract_webp_anmf_frames(
+    path: &Path,
+    out_dir: &Path,
+    max_frames: Option<usize>,
+) -> Option<(Vec<std::path::PathBuf>, f64)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut frame_paths = Vec::new();
+    let mut total_dur_ms = 0u64;
+    let mut pos = 12usize;
+
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload = pos + 8;
+        if payload + sz > bytes.len() {
+            break;
+        }
+        if fourcc == b"ANMF" && sz > 16 {
+            let w_minus_1 = &bytes[payload + 6..payload + 9];
+            let h_minus_1 = &bytes[payload + 9..payload + 12];
+            let dur = read_u24_le(&bytes, payload + 12) as u64;
+            total_dur_ms += if dur == 0 { 40 } else { dur };
+
+            let frame_data = &bytes[payload + 16..payload + sz];
+            let has_alph = frame_data.len() >= 4 && &frame_data[0..4] == b"ALPH";
+            let vp8x_len = if has_alph { 18usize } else { 0usize };
+            let riff_size = (4 + vp8x_len + frame_data.len()) as u32;
+            let mut single = Vec::with_capacity(8 + riff_size as usize);
+            single.extend_from_slice(b"RIFF");
+            single.extend_from_slice(&riff_size.to_le_bytes());
+            single.extend_from_slice(b"WEBP");
+            if has_alph {
+                single.extend_from_slice(b"VP8X");
+                single.extend_from_slice(&10u32.to_le_bytes());
+                single.extend_from_slice(&[0x10, 0, 0, 0]);
+                single.extend_from_slice(w_minus_1);
+                single.extend_from_slice(h_minus_1);
+            }
+            single.extend_from_slice(frame_data);
+
+            let idx = frame_paths.len() + 1;
+            let fpath = out_dir.join(format!("frame_{idx:04}.webp"));
+            std::fs::write(&fpath, &single).ok()?;
+            frame_paths.push(fpath);
+            if let Some(limit) = max_frames {
+                if frame_paths.len() >= limit {
+                    break;
+                }
+            }
+        }
+        pos = payload + sz + (sz % 2);
+    }
+
+    if frame_paths.is_empty() {
+        return None;
+    }
+    let avg_dur_ms = (total_dur_ms as f64) / (frame_paths.len() as f64);
+    let fps = (1000.0 / avg_dur_ms.max(10.0)).clamp(1.0, 60.0);
+    Some((frame_paths, fps))
+}
+
+fn enrich_webp_probe_info(info: &mut MediaInfo) {
+    let is_webp = Path::new(&info.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+        || info.format_name.contains("webp");
+    if !is_webp {
+        return;
+    }
+    let Some((w, h, frames, dur_s)) = inspect_webp_riff(Path::new(&info.path)) else {
+        return;
+    };
+    if frames > 1 && info.duration_s.is_none() {
+        info.duration_s = dur_s;
+    }
+    if let Some(vs) = info
+        .streams
+        .iter_mut()
+        .find(|s| s.codec_type.eq_ignore_ascii_case("video"))
+    {
+        if vs.width.unwrap_or(0) == 0 {
+            vs.width = Some(w);
+        }
+        if vs.height.unwrap_or(0) == 0 {
+            vs.height = Some(h);
+        }
+        if frames > 1 {
+            vs.nb_frames = Some(frames);
+        }
+    }
+}
+
+fn thumbnail_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn thumbnail_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(3))
+}
+
+#[tauri::command]
+pub async fn get_media_thumbnail(
+    path: String,
+    category: Category,
+) -> Result<Option<String>, String> {
+    if category == Category::Other {
+        return Ok(None);
+    }
+    if let Ok(guard) = thumbnail_cache().lock() {
+        if let Some(cached) = guard.get(&path) {
+            return Ok(cached.clone());
+        }
+    }
+
+    let _permit = thumbnail_semaphore()
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(guard) = thumbnail_cache().lock() {
+        if let Some(cached) = guard.get(&path) {
+            return Ok(cached.clone());
+        }
+    }
+
+    let ffmpeg_bin = crate::media::resolve_media_sidecar("ffmpeg").map_err(|e| e.to_string())?;
+    let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let out_jpg = temp_dir.path().join("thumb.jpg");
+    let out_str = out_jpg.to_string_lossy().into_owned();
+
+    // If animated WebP, extract first ANMF frame so ffmpeg can decode it cleanly
+    let input_for_ffmpeg = if category == Category::Image && is_animated_webp_file(Path::new(&path)) {
+        if let Some((frames, _)) = extract_webp_anmf_frames(Path::new(&path), temp_dir.path(), Some(1)) {
+            frames[0].to_string_lossy().into_owned()
+        } else {
+            path.clone()
+        }
+    } else {
+        path.clone()
+    };
+
+    let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+    crate::media::configure_tokio_no_window(&mut cmd);
+    cmd.kill_on_drop(true).args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-i",
+        &input_for_ffmpeg,
+        "-an",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=80:80:force_original_aspect_ratio=increase,crop=80:80",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "6",
+        &out_str,
+    ]);
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output()).await;
+    let result = std::fs::read(&out_jpg)
+        .ok()
+        .filter(|b| !b.is_empty())
+        .map(|bytes| {
+            let b64 = crate::media::encoder::base64_encode(&bytes);
+            format!("data:image/jpeg;base64,{b64}")
+        });
+
+    if let Ok(mut guard) = thumbnail_cache().lock() {
+        guard.insert(path, result.clone());
+    }
+    Ok(result)
+}
+
+fn is_technical_metadata_tag(key: &str, value: &serde_json::Value) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "major_brand"
+            | "minor_version"
+            | "compatible_brands"
+            | "encoder"
+            | "vendor_id"
+            | "duration"
+            | "timecode"
+            | "rotate"
+            | "bps"
+            | "lavf"
+    ) || lower.starts_with("_statistics_")
+        || lower.starts_with("number_of_")
+        || lower.starts_with("bps-")
+        || lower.starts_with("duration-")
+        || (lower == "language" && matches!(value.as_str(), Some("und" | "unk" | "")))
+        || (lower == "handler_name"
+            && value.as_str().is_some_and(|v| {
+                v.ends_with("Handler")
+                    || v.contains("Media Handler")
+                    || v.starts_with("ISO Media file")
+                    || v == "Core Media Audio"
+                    || v == "Core Media Video"
+            }))
+}
+
+pub(crate) fn verify_metadata_report_json(
+    path: &str,
+    report: &serde_json::Value,
+    overrides: &std::collections::HashMap<String, String>,
+) -> Result<bool, MediaError> {
+    let opus = report["format"]["format_name"] == "ogg";
+    let is_avif = path.to_ascii_lowercase().ends_with(".avif")
+        || report["format"]["tags"]["major_brand"].as_str() == Some("avif");
+    let image_tags: super::estimate::MetadataOverrides =
+        serde_json::from_value(serde_json::to_value(overrides)?)?;
+    let clean = |entry: &serde_json::Value, allow_overrides: bool, allow_avif_stream_title: bool| {
+        entry.get("tags").and_then(serde_json::Value::as_object).is_none_or(|tags| {
+            tags.iter().all(|(key, value)| {
+                (key == "XML:com.adobe.xmp" && value.as_str().is_some_and(|v| super::image_metadata::matches_png_xmp(&image_tags, v)))
+                    || (entry["codec_type"] == "attachment" && matches!(key.as_str(), "filename" | "mimetype"))
+                    || (allow_avif_stream_title && key == "title" && matches!(value.as_str(), Some("Color" | "Alpha")))
+                    || is_technical_metadata_tag(key, value)
+                    || (allow_overrides
+                        && overrides
+                            .iter()
+                            .any(|(name, expected)| name.eq_ignore_ascii_case(key) && value.as_str() == Some(expected.as_str())))
+            })
+        })
+    };
+    Ok(report.get("format").is_some_and(|entry| clean(entry, true, false))
+        && ["streams", "chapters"].into_iter().all(|section| {
+            report.get(section).and_then(serde_json::Value::as_array)
+                .is_none_or(|entries| entries.iter().all(|entry| clean(entry, opus && entry["codec_name"] == "opus", is_avif && section == "streams")))
+        }))
+}
+
+#[tauri::command]
+pub async fn verify_output_metadata(path: String, overrides: std::collections::HashMap<String, String>) -> Result<bool, MediaError> {
+    let bin = crate::media::resolve_media_sidecar("ffprobe")?;
+    let mut command = tokio::process::Command::new(bin);
+    crate::media::configure_tokio_no_window(&mut command);
+    command.kill_on_drop(true).args([
+        "-v", "error", "-of", "json", "-show_format", "-show_streams", "-show_chapters", &path,
+    ]);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), command.output())
+        .await.map_err(|_| MediaError::Execution("Metadata verification timed out".into()))??;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    verify_metadata_report_json(&path, &report, &overrides)
 }
 
 #[cfg(test)]
@@ -724,6 +1474,33 @@ mod tests {
     }
 
     #[test]
+    fn txt_repeated_sample_with_tty_ansi_stream_is_classified_as_other() {
+        let tty_json = r#"{
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "ansi",
+                    "width": 640,
+                    "height": 400,
+                    "avg_frame_rate": "25/1",
+                    "r_frame_rate": "25/1",
+                    "disposition": { "attached_pic": 0 }
+                }
+            ],
+            "chapters": [],
+            "format": { "format_name": "tty", "duration": "1.600000", "size": "143360" }
+        }"#;
+        let info = parse_ffprobe_json("amostra.txt", tty_json).unwrap();
+        assert_eq!(classify(&info), Category::Other);
+        assert_eq!(info.streams[0].fps, Some(25.0));
+
+        // Even with a generic or empty extension, tty + ansi pseudo-video must not become Video
+        let pseudo_only = parse_ffprobe_json("amostra_sem_ext", tty_json).unwrap();
+        assert_eq!(classify(&pseudo_only), Category::Other);
+    }
+
+    #[test]
     fn test_scale_step_down_full_ladder() {
         assert_eq!(scale_target(3840, 2160, ScaleMode::StepDown), Some((2560, 1440)));
         assert_eq!(scale_target(2560, 1440, ScaleMode::StepDown), Some((1920, 1080)));
@@ -733,10 +1510,137 @@ mod tests {
         assert_eq!(scale_target(960, 540, ScaleMode::StepDown), None);
         assert_eq!(scale_target(640, 480, ScaleMode::StepDown), None);
         assert_eq!(scale_target(1280, 720, ScaleMode::Original), None);
-        // Never upscale
+        // Never upscale by default
         assert_eq!(
             scale_target(1280, 720, ScaleMode::MaxClass(ScaleClass::P1080)),
             None
         );
+        // Upscale explicitly allowed
+        assert_eq!(
+            scale_target_with_upscale(854, 480, ScaleMode::MaxClass(ScaleClass::P1080), true),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            scale_target_with_upscale(854, 480, ScaleMode::MaxClass(ScaleClass::P540), true),
+            Some((960, 540))
+        );
+    }
+
+    #[test]
+    fn photo_pixel_ceiling_caps_both_orientations_and_never_enlarges() {
+        assert_eq!(scale_target(6000, 6000, ScaleMode::MaxPixels(4000)), Some((4000, 4000)));
+        assert_eq!(scale_target(6000, 4000, ScaleMode::MaxPixels(4001)), Some((4001, 2667)));
+        assert_eq!(scale_target(4000, 6000, ScaleMode::MaxPixels(4001)), Some((2667, 4001)));
+        assert_eq!(scale_target_with_upscale(800, 600, ScaleMode::MaxPixels(4000), true), None);
+        assert_eq!(scale_target(4000, 2700, ScaleMode::MaxPixels(4000)), None);
+        assert_eq!(scale_target(6000, 4000, ScaleMode::MaxPixels(0)), None);
+    }
+
+    #[test]
+    fn test_classify_by_extension_and_fallback() {
+        assert_eq!(classify_by_extension("clip.MP4"), Category::Video);
+        assert_eq!(classify_by_extension("C:\\Videos\\movie.mkv"), Category::Video);
+        assert_eq!(classify_by_extension("photo.PNG"), Category::Image);
+        assert_eq!(classify_by_extension("pic.jpeg"), Category::Image);
+        assert_eq!(classify_by_extension("song.flac"), Category::Audio);
+        assert_eq!(classify_by_extension("voice.opus"), Category::Audio);
+        assert_eq!(classify_by_extension("report.pdf"), Category::Other);
+        assert_eq!(classify_by_extension("noext"), Category::Other);
+
+        let fb = fallback_probe_result("video.mp4", 12345, Category::Video);
+        assert_eq!(fb.category, Category::Video);
+        assert_eq!(fb.info.size_bytes, 12345);
+        assert_eq!(classify(&fb.info), Category::Video);
+    }
+
+    #[test]
+    fn test_technical_metadata_whitelist_allows_muxer_stats_and_rejects_user_tags() {
+        assert!(is_technical_metadata_tag("encoder", &serde_json::json!("Lavf61.1.100")));
+        assert!(is_technical_metadata_tag("_STATISTICS_TAGS", &serde_json::json!("BPS DURATION")));
+        assert!(is_technical_metadata_tag("NUMBER_OF_FRAMES-eng", &serde_json::json!("1200")));
+        assert!(is_technical_metadata_tag("BPS", &serde_json::json!("450000")));
+        assert!(is_technical_metadata_tag("handler_name", &serde_json::json!("ISO Media file produced by Google Inc.")));
+        assert!(is_technical_metadata_tag("language", &serde_json::json!("und")));
+        assert!(!is_technical_metadata_tag("artist", &serde_json::json!("Pedro")));
+        assert!(!is_technical_metadata_tag("comment", &serde_json::json!("Private note")));
+        assert!(!is_technical_metadata_tag("location", &serde_json::json!("-23.55,-46.63")));
+    }
+
+    #[test]
+    fn avif_stream_color_alpha_titles_allowed_in_metadata_verification() {
+        let overrides = std::collections::HashMap::new();
+        let clean_avif = serde_json::json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "tags": { "major_brand": "avif" } },
+            "streams": [
+                { "codec_type": "video", "tags": { "title": "Color" } },
+                { "codec_type": "video", "tags": { "title": "Alpha" } }
+            ],
+            "chapters": []
+        });
+        assert!(verify_metadata_report_json("out.avif", &clean_avif, &overrides).unwrap());
+
+        let dirty_stream_title = serde_json::json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "tags": { "major_brand": "avif" } },
+            "streams": [{ "codec_type": "video", "tags": { "title": "Secret" } }],
+            "chapters": []
+        });
+        assert!(!verify_metadata_report_json("out.avif", &dirty_stream_title, &overrides).unwrap());
+
+        let dirty_user_tag = serde_json::json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "tags": { "major_brand": "avif", "artist": "Pedro" } },
+            "streams": [{ "codec_type": "video", "tags": { "title": "Color" } }],
+            "chapters": []
+        });
+        assert!(!verify_metadata_report_json("out.avif", &dirty_user_tag, &overrides).unwrap());
+
+        let non_avif = serde_json::json!({
+            "format": { "format_name": "matroska,webm" },
+            "streams": [{ "codec_type": "video", "tags": { "title": "Color" } }],
+            "chapters": []
+        });
+        assert!(!verify_metadata_report_json("out.mkv", &non_avif, &overrides).unwrap());
+    }
+
+    #[test]
+    fn parses_tile_grid_stream_groups_and_classifies_svg_as_other() {
+        let json = serde_json::json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "size": "2832865" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "hevc", "width": 512, "height": 512, "pix_fmt": "yuvj420p" },
+                { "index": 1, "codec_type": "video", "codec_name": "hevc", "width": 512, "height": 512, "pix_fmt": "yuvj420p" },
+                { "index": 2, "codec_type": "video", "codec_name": "hevc", "width": 512, "height": 512, "pix_fmt": "yuvj420p" },
+                { "index": 3, "codec_type": "video", "codec_name": "hevc", "width": 512, "height": 512, "pix_fmt": "yuvj420p" },
+                { "index": 4, "codec_type": "video", "codec_name": "hevc", "width": 500, "height": 400, "pix_fmt": "gray" }
+            ],
+            "stream_groups": [{
+                "index": 0,
+                "type": "Tile Grid",
+                "components": [{
+                    "coded_width": 1024,
+                    "coded_height": 1024,
+                    "width": 1000,
+                    "height": 800,
+                    "subcomponents": [
+                        { "stream_index": 3, "tile_horizontal_offset": 512, "tile_vertical_offset": 512 },
+                        { "stream_index": 0, "tile_horizontal_offset": 0, "tile_vertical_offset": 0 },
+                        { "stream_index": 2, "tile_horizontal_offset": 0, "tile_vertical_offset": 512 },
+                        { "stream_index": 1, "tile_horizontal_offset": 512, "tile_vertical_offset": 0 }
+                    ]
+                }]
+            }],
+            "chapters": []
+        });
+        let info = parse_ffprobe_json("wall.heic", &json.to_string()).unwrap();
+        let grid = info.tile_grid.as_ref().expect("tile grid parsed");
+        assert_eq!((grid.width, grid.height), (1000, 800));
+        assert_eq!(grid.tile_streams, vec![0, 1, 2, 3]);
+        assert_eq!(info.effective_image_dimensions(), Some((1000, 800)));
+
+        let svg = parse_ffprobe_json(
+            "sample-2.svg",
+            r#"{"format":{"format_name":"svg_pipe","size":"1072"},"streams":[{"index":0,"codec_type":"video","codec_name":"svg","width":0,"height":0}],"chapters":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(classify(&svg), Category::Other);
     }
 }

@@ -7,6 +7,8 @@ export type ScaleMode =
   | { MaxClass: ScaleClass }
   | "StepDown";
 
+export type ImageScaleMode = ScaleMode | { MaxPixels: number };
+
 export interface StreamInfo {
   index: number;
   codec_type: string;
@@ -19,9 +21,14 @@ export interface StreamInfo {
   channel_layout: string | null;
   attached_pic: boolean;
   nb_frames: number | null;
+  pix_fmt?: string | null;
+  color_transfer?: string | null;
+  fps?: number | null;
 }
 
 export interface MediaInfo {
+  avif_density?: "efficient" | "sample" | "recompress";
+  tile_grid?: { width: number; height: number } | null;
   path: string;
   size_bytes: number;
   format_name: string;
@@ -38,17 +45,45 @@ export interface ProbeResult extends MediaInfo {
 export interface InputFileItem {
   path: string;
   relativePath: string;
+  modifiedAtMs?: number | null;
+  archiveSampleRatio?: number | null;
   probe: ProbeResult;
   included: boolean;
+  originalAction?: OriginalAction;
 }
 
+export type OriginalAction = "copy" | "skip";
+
 export type ConfigMode = "basic" | "advanced";
+// Serialized values describe compression strength. "high" maps to the lowest quality preset in the UI.
 export type QualityTier = "low" | "medium" | "high";
 export type VideoCodecFamily = "av1" | "hevc" | "vp9";
 export type VideoRateMode = "crf" | "vbr";
+export type VideoOutputContainer = "auto" | "mp4" | "mkv" | "webm";
+export type VideoAudioCodecChoice = "auto" | "opus" | "aac" | "mp3" | "copy";
+export type ImageCodecChoice = "avif" | "webp" | "jpeg" | "png";
+export type AudioCodecChoice = "opus" | "mp3";
+
+export interface MetadataOverrides {
+  title: string;
+  artist: string;
+  album: string;
+  date: string;
+  comment: string;
+}
+
+export interface FileMediaOverride {
+  video?: Partial<MediaConfig["video"]>;
+  audio?: Partial<MediaConfig["audio"]>;
+  image?: Partial<MediaConfig["image"]>;
+}
 
 export interface MediaConfig {
   mode: ConfigMode;
+  allowLarger: boolean;
+  allowUpscale?: boolean;
+  originalAction: OriginalAction;
+  cpuThreads?: number | null;
   video: {
     enabled: boolean;
     codecFamily: VideoCodecFamily;
@@ -57,24 +92,42 @@ export interface MediaConfig {
     preferGpu: boolean;
     selectedGpuEncoder: string | null;
     rateMode: VideoRateMode;
+    multipass: boolean;
     crfValue: number; // AV1 CPU: 28..48, AV1 GPU: 28..40, HEVC: 20..36, VP9: 30..42
     vbrKbps: number;
+    adaptiveEffort?: number; // 10..90 (default 50) for heterogeneous resolution/FPS video batches
     preset: number; // SVT-AV1 / x265: 5..9 (default 7), VP9: 2..4
+    maxFps: number | null;
     denoise: boolean;
     stripMetadata: boolean;
+    metadataOverrides: MetadataOverrides;
+    outputContainer: VideoOutputContainer;
+    audioCodec?: VideoAudioCodecChoice;
+    audioBitrateKbps?: number;
   };
   audio: {
     enabled: boolean;
+    codec: AudioCodecChoice;
     tier: QualityTier;
+    bitrateKbps: number;
     useLegacyMp3: boolean;
     stripMetadata: boolean;
+    metadataOverrides: MetadataOverrides;
   };
   image: {
     enabled: boolean;
+    codec: ImageCodecChoice;
     tier: QualityTier;
+    scaleMode?: ImageScaleMode;
+    quality: number;
+    avifLossless: boolean;
+    pngColorBits?: number | null;
+    keepOptimizedFormats?: boolean;
     useLegacyWebp: boolean;
     stripMetadata: boolean;
+    metadataOverrides: MetadataOverrides;
   };
+  fileOverrides?: Record<string, FileMediaOverride>;
 }
 
 export interface ItemEstimate {
@@ -85,6 +138,7 @@ export interface ItemEstimate {
   max_bytes: number;
   is_exact_vbr: boolean;
   passthrough: boolean;
+  is_sampled?: boolean;
 }
 
 export interface BatchEstimate {
@@ -92,6 +146,13 @@ export interface BatchEstimate {
   total_original_bytes: number;
   total_min_bytes: number;
   total_max_bytes: number;
+  is_sampled?: boolean;
+}
+
+export interface SampleEstimateProgressEvent {
+  completed: number;
+  total: number;
+  current_path: string;
 }
 
 export interface MediaProgressEvent {
@@ -124,6 +185,7 @@ export interface OptimizedItemResult {
   status: OptimizationItemStatus;
   badge: string;
   warning?: string | null;
+  metadataStatus?: "requested" | "verified";
   errorDetail?: string | null;
 }
 
@@ -133,13 +195,56 @@ export interface ArchivePackConfig {
   mode: ConfigMode;
   format: ArchiveFormat;
   level: number; // zst/7z: 3..19 (default 7), 7z_lzma2: 1..9 (default 5), zip: 5
+  threads: number | null;
   encrypt: boolean;
+  useZipCompat: boolean;
   password: string;
   passwordConfirm: string;
   archiveName: string;
 }
 
 export type DestinationKind = "another_folder" | "rename_omega" | "replace_originals";
+
+export type FileOutputAction = "global" | "main_pack" | "separate" | "custom_pack" | "exclude";
+
+export interface CustomPackSpec {
+  archiveName: string;
+  format: ArchiveFormat;
+  level: number;
+  encrypt?: boolean;
+  password?: string;
+}
+
+export interface FileOutputOverride {
+  action: Exclude<FileOutputAction, "global">;
+  customPack?: CustomPackSpec;
+}
+
+export type OutputFileOverrides = Record<string, FileOutputOverride>;
+
+export type OutputSplitMode = "none" | "by_type" | "by_extension";
+
+export type OutputBlockAction = "pack" | "loose" | "exclude";
+
+export type OutputBlockRule =
+  | { mode: "global" }
+  | { mode: "custom"; action: Exclude<OutputBlockAction, "pack"> }
+  | { mode: "custom"; action: "pack"; customPack: CustomPackSpec };
+
+export interface OutputAdvancedConfig {
+  enabled: boolean;
+  splitMode: OutputSplitMode;
+  blockRules: Record<string, OutputBlockRule>;
+  detachedPaths: string[];
+  fileOverrides: OutputFileOverrides;
+}
+
+export interface ArchiveOutputInfo {
+  path: string;
+  size_bytes: number;
+  format: ArchiveFormat;
+  item_count: number;
+}
 
 export type DestinationMode =
   | { mode: "another_folder"; target_dir: string }
@@ -150,13 +255,25 @@ export interface FinalizeItemResult {
   original_path: string;
   final_path: string;
   status: string;
+  recovery_path?: string | null;
+  trash_unavailable?: boolean;
+}
+
+export interface PermanentDeleteRequestItem {
+  original_path: string;
+  final_path: string;
+  recovery_path: string;
 }
 
 export interface FinalizeResult {
   archive_path?: string | null;
   archive_size_bytes?: number | null;
+  archives?: ArchiveOutputInfo[];
   items: FinalizeItemResult[];
+  replacement_error?: string | null;
 }
+
+export type ExtractConflictPolicy = "keep_both" | "skip" | "replace";
 
 export interface ArchiveEntry {
   path: string;
@@ -177,13 +294,36 @@ export interface ArchiveListing {
   format: string | null;
 }
 
+export interface FsEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  is_archive: boolean;
+  size: number;
+  modified: string | null;
+}
+
+export interface FsListing {
+  current_path: string | null;
+  parent_path: string | null;
+  entries: FsEntry[];
+}
+
+export interface ErrorLogSnapshot {
+  path: string;
+  content: string;
+  size_bytes: number;
+  line_count: number;
+}
+
 export type ThemeMode = "system" | "light" | "dark";
+
+export type AppLanguage = "pt" | "en";
 
 export type AppTab =
   | "entry"
   | "media"
   | "output"
   | "status"
-  | "browser"
   | "settings"
   | "about";

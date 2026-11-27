@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod destination;
 pub mod pack;
+pub mod progressive_zip;
 
 #[allow(unused_imports)]
 pub use browser::{
@@ -9,8 +10,9 @@ pub use browser::{
 };
 #[allow(unused_imports)]
 pub use destination::{
-    finalize_batch_output, unique_extract_dir, unique_omega_path, BatchItemInput,
-    DestinationMode, FinalizeItemResult, FinalizeResult,
+    finalize_batch_output, permanently_delete_recoverable_originals, unique_extract_dir,
+    unique_omega_path, BatchItemInput, DestinationMode, FinalizeItemResult, FinalizeResult,
+    PermanentDeleteRequestItem,
 };
 #[allow(unused_imports)]
 pub use pack::{build_pack_args, parse_7z_progress_percent, ArchiveFormat, ArchiveProgress, PackOptions};
@@ -32,6 +34,8 @@ pub enum ArchiveError {
     TrashUnavailable { path: String, reason: String },
     #[error("7z failed (exit {code:?}): {message}")]
     SevenZipFailed { code: Option<i32>, message: String },
+    #[error("operação cancelada pelo usuário")]
+    Cancelled,
     #[error("process execution error: {0}")]
     Execution(String),
     #[error("I/O error: {0}")]
@@ -47,6 +51,7 @@ impl ArchiveError {
             Self::WrongPassword => "WrongPassword",
             Self::TrashUnavailable { .. } => "TrashUnavailable",
             Self::SevenZipFailed { .. } => "SevenZipFailed",
+            Self::Cancelled => "Cancelled",
             Self::Execution(_) => "Execution",
             Self::Io(_) => "Io",
         }
@@ -97,16 +102,26 @@ const fn bundled_7z_filename() -> &'static str {
 ///
 /// Search order:
 /// 1. Same directory as `current_exe()` (Tauri dev & bundled release; `7z.dll`/`7z.so` sits alongside it)
-/// 2. Parent of `current_exe()` dir (when running unit tests from `target/debug/deps/`)
-/// 3. `CARGO_MANIFEST_DIR/binaries/<triple-filename>` (fallback for unbundled test invocations)
+/// 2. Portable bundle or release/binaries subdirectories relative to `current_exe()` dir
+/// 3. Parent of `current_exe()` dir (when running unit tests from `target/debug/deps/`)
+/// 4. `CARGO_MANIFEST_DIR/binaries/<triple-filename>` (fallback for unbundled test invocations)
 pub fn resolve_7z_binary() -> Result<PathBuf, ArchiveError> {
     let exe_name = if cfg!(windows) { "7z.exe" } else { "7z" };
+    let sidecar_name = bundled_7z_filename();
 
     if let Ok(current) = std::env::current_exe() {
         if let Some(dir) = current.parent() {
-            let direct = dir.join(exe_name);
-            if direct.is_file() {
-                return Ok(direct);
+            let candidates = [
+                dir.join(exe_name),
+                dir.join(sidecar_name),
+                dir.join("OmegaCompress_Portatil").join("Programa").join(exe_name),
+                dir.join("src-tauri").join("target").join("release").join(exe_name),
+                dir.join("src-tauri").join("binaries").join(sidecar_name),
+            ];
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
             }
             if let Some(parent) = dir.parent() {
                 let in_target = parent.join(exe_name);
@@ -119,7 +134,7 @@ pub fn resolve_7z_binary() -> Result<PathBuf, ArchiveError> {
 
     let manifest_bin = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("binaries")
-        .join(bundled_7z_filename());
+        .join(sidecar_name);
     if manifest_bin.is_file() {
         return Ok(manifest_bin);
     }

@@ -1,4 +1,5 @@
 import { Sliders, Sparkles } from "lucide-react";
+import { useI18n } from "../i18n";
 import { ConfigMode } from "../types";
 
 interface ModeSwitchProps {
@@ -10,38 +11,48 @@ interface ModeSwitchProps {
 
 const MODE_OPTIONS: {
   value: ConfigMode;
-  label: string;
+  labelPt: string;
+  labelEn: string;
   Icon: typeof Sparkles;
   activeClass: string;
 }[] = [
   {
     value: "basic",
-    label: "Modo Padrão",
+    labelPt: "Modo Padrão",
+    labelEn: "Standard Mode",
     Icon: Sparkles,
     activeClass: "bg-emerald-600 text-white shadow-xs ring-1 ring-emerald-400/50",
   },
   {
     value: "advanced",
-    label: "Modo Avançado",
+    labelPt: "Modo Avançado",
+    labelEn: "Advanced Mode",
     Icon: Sliders,
     activeClass: "bg-amber-600 text-white shadow-xs ring-1 ring-amber-400/50",
   },
 ];
 
 export function ModeBadge({ mode }: { mode: ConfigMode }) {
+  const { tr } = useI18n();
   const isAdvanced = mode === "advanced";
   const Icon = isAdvanced ? Sliders : Sparkles;
 
   return (
     <span
-      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider border ${
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold tracking-wide border select-none ${
         isAdvanced
-          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
-          : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40"
+          ? "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/35"
+          : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/35"
       }`}
     >
-      <Icon className="w-3 h-3" />
-      {isAdvanced ? "Modo Avançado" : "Modo Padrão"}
+      <Icon className="w-2.5 h-2.5" />
+      <span className="inline-grid justify-items-center">
+        {MODE_OPTIONS.map(({ value, labelPt, labelEn }) => (
+          <span key={value} className={`col-start-1 row-start-1 ${mode === value ? "" : "invisible"}`}>
+            {tr(labelPt, labelEn)}
+          </span>
+        ))}
+      </span>
     </span>
   );
 }
@@ -52,6 +63,7 @@ export function ModeSwitch({
   size = "md",
   disabled = false,
 }: ModeSwitchProps) {
+  const { tr } = useI18n();
   const paddingClass =
     size === "sm" ? "px-2.5 py-1 text-xs" : "px-3.5 py-1.5 text-xs sm:text-sm";
   const iconClass = size === "sm" ? "w-3.5 h-3.5" : "w-4 h-4";
@@ -63,11 +75,17 @@ export function ModeSwitch({
   return (
     <div
       role="group"
-      aria-label="Seletor de modo (Padrão ou Avançado)"
-      title="Alterna entre Modo Padrão e Modo Avançado em todas as abas"
+      aria-label={tr(
+        "Seletor de modo (Padrão ou Avançado)",
+        "Mode selector (Standard or Advanced)",
+      )}
+      title={tr(
+        "Alterna entre Modo Padrão e Modo Avançado em todas as abas",
+        "Switches between Standard Mode and Advanced Mode across all tabs",
+      )}
       className={`inline-flex items-center gap-1 rounded-xl border p-1 transition-colors ${wrapperClass}`}
     >
-      {MODE_OPTIONS.map(({ value, label, Icon, activeClass }) => {
+      {MODE_OPTIONS.map(({ value, labelPt, labelEn, Icon, activeClass }) => {
         const active = mode === value;
         return (
           <button
@@ -78,14 +96,14 @@ export function ModeSwitch({
             onClick={() => {
               if (!disabled && mode !== value) onChange(value);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-lg transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${paddingClass} ${
+            className={`inline-flex items-center gap-1.5 rounded-lg font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${paddingClass} ${
               active
-                ? `${activeClass} font-bold`
-                : "text-slate-600 dark:text-zinc-400 font-medium hover:text-slate-900 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800"
+                ? activeClass
+                : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 hover:bg-slate-200/70 dark:hover:bg-zinc-800"
             }`}
           >
             <Icon className={iconClass} />
-            <span>{label}</span>
+            <span>{tr(labelPt, labelEn)}</span>
           </button>
         );
       })}

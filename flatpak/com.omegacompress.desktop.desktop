@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OmegaCompress
+Comment=Optimize media and compress files
+Comment[pt_BR]=Otimize mídias e compacte arquivos
+Exec=omegacompress %F
+Icon=com.omegacompress.desktop
+Terminal=false
+Categories=Utility;Archiving;
+MimeType=application/x-7z-compressed;application/zip;application/zstd;application/x-zstd-compressed-tar;application/vnd.rar;application/x-rar;application/x-tar;

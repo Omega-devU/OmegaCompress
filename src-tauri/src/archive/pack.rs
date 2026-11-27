@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -43,6 +43,33 @@ pub struct PackOptions {
     pub password: Option<String>,
     /// Optional base filename or full filename for the created archive.
     pub archive_name: Option<String>,
+    /// Optional CPU thread count for compression (`1..=(total_cpus - 1).max(1)`). Defaults to the PC's balanced preset.
+    #[serde(default)]
+    pub threads: Option<u32>,
+}
+
+pub fn system_thread_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4)
+        .max(1)
+}
+
+pub fn recommended_default_threads(total_cpus: u32) -> u32 {
+    if total_cpus <= 1 {
+        return 1;
+    }
+    let max_allowed = total_cpus - 1;
+    let rec = (f64::from(total_cpus) * 0.75 - 1.0).round() as i64;
+    rec.clamp(1, i64::from(max_allowed)) as u32
+}
+
+pub fn resolve_pack_threads(requested: Option<u32>, total_cpus: u32) -> u32 {
+    let max_allowed = total_cpus.saturating_sub(1).max(1);
+    match requested {
+        Some(n) => n.clamp(1, max_allowed),
+        None => recommended_default_threads(total_cpus),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +133,8 @@ pub fn build_pack_args(
         }
     }
 
-    args.push("-mmt=on".to_string());
+    let threads = resolve_pack_threads(opts.threads, system_thread_count());
+    args.push(format!("-mmt={threads}"));
     args.push("-y".to_string());
     args.push("-sccUTF-8".to_string());
     args.push("-bsp1".to_string());
@@ -137,7 +165,7 @@ pub fn build_pack_args(
 /// Extracts the latest percentage (`0..=100`) from a `7z -bsp1` stdout chunk.
 pub fn parse_7z_progress_percent(chunk: &str) -> Option<u8> {
     let mut latest = None;
-    for segment in chunk.split(['\r', '\n']) {
+    for segment in chunk.split(['\r', '\n', '\x08']) {
         let trimmed = segment.trim_start();
         if let Some(pct_idx) = trimmed.find('%') {
             let digits = trimmed[..pct_idx].trim();
@@ -274,22 +302,52 @@ where
 
     let mut last_percent: Option<u8> = None;
     let mut stdout_tail = String::new();
+    let mut pending_stdout = String::new();
     if let Some(mut out) = child.stdout.take() {
         let mut buf = [0u8; 4096];
         loop {
+            if crate::media::anti_inflation::is_processing_cancelled() {
+                drop(out);
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                if let Some(path) = cleanup_on_fail {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(ArchiveError::Cancelled);
+            }
             let n = out.read(&mut buf)?;
             if n == 0 {
+                if !pending_stdout.is_empty() {
+                    if let Some(pct) = parse_7z_progress_percent(&pending_stdout) {
+                        if last_percent != Some(pct) {
+                            last_percent = Some(pct);
+                            on_progress(pct);
+                        }
+                    }
+                    pending_stdout.clear();
+                }
                 break;
             }
             let text = String::from_utf8_lossy(&buf[..n]);
-            if let Some(pct) = parse_7z_progress_percent(&text) {
-                if last_percent != Some(pct) {
-                    last_percent = Some(pct);
-                    on_progress(pct);
+            pending_stdout.push_str(&text);
+            if let Some(last_sep) = pending_stdout.rfind(['\r', '\n', '\x08']) {
+                let complete = &pending_stdout[..=last_sep];
+                if let Some(pct) = parse_7z_progress_percent(complete) {
+                    if last_percent != Some(pct) {
+                        last_percent = Some(pct);
+                        on_progress(pct);
+                    }
                 }
+                pending_stdout.drain(..=last_sep);
             }
             if stdout_tail.len() > 8192 {
-                let drain = stdout_tail.len() - 4096;
+                let mut drain = stdout_tail.len() - 4096;
+                while !stdout_tail.is_char_boundary(drain) {
+                    drain += 1;
+                }
                 stdout_tail.drain(..drain);
             }
             stdout_tail.push_str(&text);
@@ -323,6 +381,24 @@ where
     Ok(())
 }
 
+pub(super) fn verify_archive<F>(
+    archive: &Path,
+    password: Option<&str>,
+    on_progress: F,
+) -> Result<(), ArchiveError>
+where
+    F: FnMut(u8),
+{
+    let bin = resolve_7z_binary()?;
+    let args = [
+        "t".to_string(),
+        "-bsp1".to_string(),
+        "-sccUTF-8".to_string(),
+        archive.to_string_lossy().into_owned(),
+    ];
+    run_7z_command(&bin, &args, None, password, None, on_progress)
+}
+
 /// Runs `7z a` synchronously inside a blocking task, streaming `-bsp1` progress via `on_progress`.
 pub fn execute_7z_pack<F>(
     input_paths: &[PathBuf],
@@ -352,6 +428,7 @@ where
     }
 
     let bin = resolve_7z_binary()?;
+    on_progress(0);
 
     if opts.format == ArchiveFormat::Zstd {
         let single_file = input_paths.len() == 1 && input_paths[0].is_file();
@@ -392,13 +469,14 @@ where
             format!("@{}", listfile.to_string_lossy()),
         ];
 
+        // Uncompressed .tar staging typically finishes very quickly compared to Zstd compression.
         run_7z_command(
             &bin,
             &tar_args,
             working_dir.as_deref(),
             None,
             Some(&tar_path),
-            |pct| on_progress(pct / 2),
+            |pct| on_progress(((u16::from(pct) * 5) / 100) as u8),
         )?;
 
         let zst_args = build_pack_args(output_archive, &tar_path, false, opts)?;
@@ -408,7 +486,7 @@ where
             tar_tmp_dir.path().into(),
             None,
             Some(output_archive),
-            |pct| on_progress(50 + pct / 2),
+            |pct| on_progress(5 + ((u16::from(pct) * 95) / 100) as u8),
         );
         let _ = std::fs::remove_file(&tar_path);
         return res;
@@ -439,14 +517,171 @@ pub async fn pack_files_async(
     output_archive: PathBuf,
     opts: PackOptions,
 ) -> Result<(), ArchiveError> {
+    let _taskbar_guard = crate::TaskbarProgressGuard::new(app, "main");
     let app_handle = app.clone();
     tokio::task::spawn_blocking(move || {
         execute_7z_pack(&input_paths, &output_archive, &opts, |percent| {
-            let _ = app_handle.emit("archive-progress", ArchiveProgress { percent });
+            let _ = app_handle.emit_to("main", "archive-progress", ArchiveProgress { percent });
+            crate::update_taskbar_progress(&app_handle, "main", Some(f64::from(percent)));
         })
     })
     .await
     .map_err(|e| ArchiveError::Execution(format!("pack task panicked: {e}")))?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveSampleRequestItem {
+    pub path: String,
+    pub format: ArchiveFormat,
+    #[serde(default)]
+    pub level: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveSampleItemResult {
+    pub path: String,
+    pub sampled_bytes: u64,
+    pub packed_bytes: u64,
+    pub ratio: f64,
+    pub full_file: bool,
+}
+
+const ARCHIVE_SAMPLE_FULL_THRESHOLD: u64 = 2 * 1024 * 1024;
+const ARCHIVE_SAMPLE_CHUNK_BYTES: usize = 384 * 1024;
+
+pub fn sample_archive_item_blocking(item: &ArchiveSampleRequestItem) -> Option<ArchiveSampleItemResult> {
+    if crate::media::estimate::is_sample_cancelled() {
+        return None;
+    }
+    let src = Path::new(&item.path);
+    let meta = std::fs::metadata(src).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len();
+    if size == 0 {
+        return Some(ArchiveSampleItemResult {
+            path: item.path.clone(),
+            sampled_bytes: 0,
+            packed_bytes: 0,
+            ratio: 1.0,
+            full_file: true,
+        });
+    }
+
+    let tmp_dir = TempDir::new().ok()?;
+    let (sample_input, sampled_bytes, full_file) = if size <= ARCHIVE_SAMPLE_FULL_THRESHOLD {
+        (src.to_path_buf(), size, true)
+    } else {
+        let mut f = std::fs::File::open(src).ok()?;
+        let slice_path = tmp_dir.path().join("sample.bin");
+        let mut out = std::fs::File::create(&slice_path).ok()?;
+        let mut total_written = 0u64;
+        let max_offset = size.saturating_sub(ARCHIVE_SAMPLE_CHUNK_BYTES as u64);
+        let offsets = [0u64, (max_offset * 45) / 100, (max_offset * 85) / 100];
+        let mut buf = vec![0u8; ARCHIVE_SAMPLE_CHUNK_BYTES];
+        for (idx, offset) in offsets.iter().enumerate() {
+            if idx > 0 && *offset <= offsets[idx - 1] {
+                continue;
+            }
+            if f.seek(SeekFrom::Start(*offset)).is_err() {
+                break;
+            }
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).ok()?;
+            total_written = total_written.saturating_add(n as u64);
+        }
+        out.flush().ok()?;
+        if total_written == 0 {
+            return None;
+        }
+        (slice_path, total_written, false)
+    };
+
+    if crate::media::estimate::is_sample_cancelled() {
+        return None;
+    }
+
+    let archive_path = tmp_dir.path().join(format!("sample.{}", item.format.extension()));
+    let opts = PackOptions {
+        format: item.format,
+        level: item.level,
+        password: None,
+        archive_name: None,
+        threads: None,
+    };
+    execute_7z_pack(&[sample_input], &archive_path, &opts, |_| {}).ok()?;
+    let packed_bytes = std::fs::metadata(&archive_path).ok()?.len();
+    let ratio = if sampled_bytes == 0 {
+        1.0
+    } else {
+        (packed_bytes as f64 / sampled_bytes as f64).clamp(0.01, 1.05)
+    };
+
+    Some(ArchiveSampleItemResult {
+        path: item.path.clone(),
+        sampled_bytes,
+        packed_bytes,
+        ratio,
+        full_file,
+    })
+}
+
+#[tauri::command]
+pub async fn sample_archive_estimate(
+    app: tauri::AppHandle,
+    items: Vec<ArchiveSampleRequestItem>,
+    base_completed: Option<usize>,
+    total_steps: Option<usize>,
+    reset_cancel: Option<bool>,
+) -> Result<Vec<ArchiveSampleItemResult>, String> {
+    if reset_cancel.unwrap_or(false) {
+        let _ = crate::media::estimate::reset_sample_cancel();
+    }
+    let start_completed = base_completed.unwrap_or(0);
+    let total = total_steps.unwrap_or_else(|| start_completed.saturating_add(items.len()));
+    let mut results = Vec::with_capacity(items.len());
+
+    for (idx, item) in items.into_iter().enumerate() {
+        if crate::media::estimate::is_sample_cancelled() {
+            return Err("Estimativa por amostra cancelada.".to_string());
+        }
+        let current_path = item.path.clone();
+        let _ = app.emit(
+            "sample-estimate-progress",
+            crate::media::estimate::SampleEstimateProgressEvent {
+                completed: start_completed.saturating_add(idx),
+                total,
+                current_path: current_path.clone(),
+            },
+        );
+
+        let sampled = tokio::task::spawn_blocking(move || sample_archive_item_blocking(&item))
+            .await
+            .map_err(|e| format!("Falha ao amostrar pacote: {e}"))?;
+
+        if crate::media::estimate::is_sample_cancelled() {
+            return Err("Estimativa por amostra cancelada.".to_string());
+        }
+
+        if let Some(res) = sampled {
+            results.push(res);
+        }
+
+        let _ = app.emit(
+            "sample-estimate-progress",
+            crate::media::estimate::SampleEstimateProgressEvent {
+                completed: start_completed.saturating_add(idx + 1),
+                total,
+                current_path,
+            },
+        );
+    }
+
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -469,6 +704,7 @@ mod tests {
                 level: Some(20),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
         );
         assert!(matches!(err, Err(ArchiveError::InvalidInput(_))));
@@ -482,6 +718,7 @@ mod tests {
                 level: Some(0),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
         );
         assert!(matches!(err_low, Err(ArchiveError::InvalidInput(_))));
@@ -495,6 +732,7 @@ mod tests {
                 level: Some(1),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
         )
         .unwrap();
@@ -509,6 +747,7 @@ mod tests {
                 level: Some(1),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
         )
         .unwrap();
@@ -524,6 +763,7 @@ mod tests {
                 level: Some(7),
                 password: Some("Secret".into()),
                 archive_name: None,
+                threads: None,
             },
         );
         assert!(matches!(err_zst_pw, Err(ArchiveError::InvalidInput(_))));
@@ -537,6 +777,7 @@ mod tests {
                 level: Some(9),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
         )
         .unwrap();
@@ -553,6 +794,7 @@ mod tests {
                 level: Some(15), // clamped to 9
                 password: Some("Pw123".into()),
                 archive_name: None,
+                threads: None,
             },
         )
         .unwrap();
@@ -572,6 +814,7 @@ mod tests {
                 level: Some(15),
                 password: Some("Secret123".into()),
                 archive_name: None,
+                threads: None,
             },
         )
         .unwrap();
@@ -591,6 +834,7 @@ mod tests {
                 level: Some(19),
                 password: Some("Secret123".into()),
                 archive_name: None,
+                threads: None,
             },
         )
         .unwrap();
@@ -606,6 +850,7 @@ mod tests {
     fn parses_bsp1_progress_percentages() {
         assert_eq!(parse_7z_progress_percent("  0%"), Some(0));
         assert_eq!(parse_7z_progress_percent("\r 42% 3 - video.mkv"), Some(42));
+        assert_eq!(parse_7z_progress_percent("\x08\x08\x08\x08 37%"), Some(37));
         assert_eq!(parse_7z_progress_percent("10%\r 99%\r100%"), Some(100));
         assert_eq!(parse_7z_progress_percent("Everything is Ok"), None);
     }
@@ -632,6 +877,7 @@ mod tests {
                 level: Some(7),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
             |_| {},
         )
@@ -659,12 +905,14 @@ mod tests {
                 level: Some(7),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
             |_| {},
         )
         .unwrap();
         assert!(out_tar_zst.is_file());
         let tar_zst_listing = inspect_archive_blocking(&out_tar_zst, None).unwrap();
+        assert!(tar_zst_listing.entries.iter().all(|entry| entry.packed_size.is_none()));
         assert!(tar_zst_listing.entries.iter().any(|e| e.path == "sub/dados.log"));
 
         let ext_tar_zst = dir.path().join("ext_tar_zst");
@@ -689,6 +937,7 @@ mod tests {
                 level: Some(5),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
             |_| {},
         )
@@ -710,6 +959,7 @@ mod tests {
                 level: Some(3),
                 password: None,
                 archive_name: None,
+                threads: None,
             },
             |p| seen_pcts.push(p),
         )
@@ -735,6 +985,7 @@ mod tests {
                 level: Some(7),
                 password: Some("OmegaPw#2026".into()),
                 archive_name: None,
+                threads: None,
             },
             |_| {},
         )
@@ -761,6 +1012,7 @@ mod tests {
                 level: None,
                 password: Some("ZipSecret99".into()),
                 archive_name: None,
+                threads: None,
             },
             |_| {},
         )
@@ -773,5 +1025,55 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.method.as_deref().unwrap_or("").contains("AES-256")));
+    }
+
+    #[test]
+    fn thread_recommendations_and_mmt_flag_rules() {
+        assert_eq!(recommended_default_threads(1), 1);
+        assert_eq!(recommended_default_threads(2), 1);
+        assert_eq!(recommended_default_threads(4), 2);
+        assert_eq!(recommended_default_threads(8), 5);
+        assert_eq!(recommended_default_threads(16), 11);
+        assert_eq!(recommended_default_threads(20), 14);
+
+        assert_eq!(resolve_pack_threads(Some(0), 16), 1);
+        assert_eq!(resolve_pack_threads(Some(16), 16), 15);
+        assert_eq!(resolve_pack_threads(Some(20), 20), 19);
+        assert_eq!(resolve_pack_threads(Some(2), 2), 1);
+
+        let args = build_pack_args(
+            Path::new("out.7z"),
+            Path::new("lista.txt"),
+            true,
+            &PackOptions {
+                format: ArchiveFormat::SevenZip,
+                level: Some(7),
+                password: None,
+                archive_name: None,
+                threads: Some(2),
+            },
+        )
+        .unwrap();
+        let expected = format!("-mmt={}", resolve_pack_threads(Some(2), system_thread_count()));
+        assert!(args.contains(&expected));
+    }
+
+    #[test]
+    fn sample_archive_ratio_measures_compressible_file() {
+        let dir = TempDir::new().unwrap();
+        let doc = dir.path().join("texto.txt");
+        std::fs::write(&doc, "Linha repetida para testar compressão real em pacote.\n".repeat(400)).unwrap();
+
+        let sampled = sample_archive_item_blocking(&ArchiveSampleRequestItem {
+            path: doc.to_string_lossy().into_owned(),
+            format: ArchiveFormat::Zstd,
+            level: Some(7),
+        })
+        .expect("should sample compressible file");
+
+        assert!(sampled.full_file);
+        assert!(sampled.sampled_bytes > 0);
+        assert!(sampled.packed_bytes > 0);
+        assert!(sampled.ratio < 0.3, "expected high compressibility ratio < 0.3, got {}", sampled.ratio);
     }
 }

@@ -269,16 +269,18 @@ fetch_for_triple() {
       require_cmd tar
       require_cmd unzip
 
-      echo "[1/4] FFmpeg + FFprobe (BtbN ${BTBN_TAG})"
-      local ff_tar="${CACHE_DIR}/ffmpeg-${BTBN_VER}-linux64-gpl.tar.xz"
-      download_verified "${FFMPEG_LINUX_X64_URL}" "${ff_tar}" "${FFMPEG_LINUX_X64_SHA}"
-      local ff_ext="${EXTRACT_DIR}/ffmpeg-${triple}"
-      mkdir -p "${ff_ext}"
-      tar -xJf "${ff_tar}" -C "${ff_ext}" --strip-components=2 \
-        "ffmpeg-${BTBN_VER}-linux64-gpl/bin/ffmpeg" \
-        "ffmpeg-${BTBN_VER}-linux64-gpl/bin/ffprobe"
-      install_bin "${ff_ext}/ffmpeg" "${BIN_DIR}/ffmpeg-${triple}"
-      install_bin "${ff_ext}/ffprobe" "${BIN_DIR}/ffprobe-${triple}"
+      if [[ "${OMEGA_SKIP_FFMPEG:-0}" != 1 ]]; then
+        echo "[1/4] FFmpeg + FFprobe (BtbN ${BTBN_TAG})"
+        local ff_tar="${CACHE_DIR}/ffmpeg-${BTBN_VER}-linux64-gpl.tar.xz"
+        download_verified "${FFMPEG_LINUX_X64_URL}" "${ff_tar}" "${FFMPEG_LINUX_X64_SHA}"
+        local ff_ext="${EXTRACT_DIR}/ffmpeg-${triple}"
+        mkdir -p "${ff_ext}"
+        tar -xJf "${ff_tar}" -C "${ff_ext}" --strip-components=2 \
+          "ffmpeg-${BTBN_VER}-linux64-gpl/bin/ffmpeg" \
+          "ffmpeg-${BTBN_VER}-linux64-gpl/bin/ffprobe"
+        install_bin "${ff_ext}/ffmpeg" "${BIN_DIR}/ffmpeg-${triple}"
+        install_bin "${ff_ext}/ffprobe" "${BIN_DIR}/ffprobe-${triple}"
+      fi
 
       echo "[2/4] avifenc (libavif ${LIBAVIF_VER})"
       local avif_zip="${CACHE_DIR}/libavif-${LIBAVIF_VER}-linux-x64.zip"
