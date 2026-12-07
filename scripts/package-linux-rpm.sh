@@ -42,7 +42,7 @@ ln -s "../%{_lib}/%{name}/omegacompress" "%{buildroot}%{_bindir}/%{name}"
 %{_datadir}/applications/%{omega_app_id}.desktop
 %{_datadir}/icons/hicolor/*/apps/%{omega_app_id}.png
 %if "%{name}" == "omegacompress-public"
-%license %{_docdir}/%{name}/LICENCAS.md
+%license %{_docdir}/%{name}/LICENSES.md
 %endif
 %license %{_docdir}/%{name}/THIRD_PARTY_LICENSES.md
 %doc %{_docdir}/%{name}/BUILD_VERSION

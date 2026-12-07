@@ -72,8 +72,8 @@ foreach ($tool in @("avifenc", "cwebp", "7z")) {
     Copy-Item -LiteralPath (Join-Path $project "src-tauri/binaries/${tool}-$triple.exe") -Destination $bin -Force
 }
 Copy-Item -LiteralPath (Join-Path $project "src-tauri/binaries/7z.dll") -Destination $bin -Force
-Copy-Item -LiteralPath (Join-Path $project "github/LICENCAS.md") -Destination $stageTauri -Force
-$resources = @{ "binaries/7z.dll" = "7z.dll"; "LICENCAS.md" = "LICENCAS.md" }
+Copy-Item -LiteralPath (Join-Path $project "github/LICENSES.md") -Destination $stageTauri -Force
+$resources = @{ "binaries/7z.dll" = "7z.dll"; "LICENSES.md" = "LICENSES.md" }
 foreach ($dll in Get-ChildItem -File $sidecarDir -Filter "*.dll") {
     Copy-Item -LiteralPath $dll.FullName -Destination $bin -Force
     $resources["binaries/$($dll.Name)"] = $dll.Name

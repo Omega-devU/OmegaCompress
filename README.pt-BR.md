@@ -59,9 +59,9 @@ sudo apt install ./OmegaCompress-Public_0.7.0_amd64.deb
 omegacompress-public
 ```
 
-Para adicionar ações no menu de contexto do **Dolphin** (KDE), baixe `integrar-menu-linux.sh` da Release e execute:
+Para adicionar ações no menu de contexto do **Dolphin** (KDE), baixe `integrate-linux-menu.sh` da Release e execute:
 ```sh
-bash integrar-menu-linux.sh install
+bash integrate-linux-menu.sh install
 ```
 
 ## Apoio, Contato e Créditos

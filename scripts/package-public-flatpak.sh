@@ -57,7 +57,7 @@ for size in 32 128 256; do
     [[ "$size" != 256 ]] || icon=128x128@2x.png
     install -Dm644 "$project/src-tauri/icons/$icon" "$build/files/share/icons/hicolor/${size}x${size}/apps/$app_id.png"
 done
-install -Dm644 "$project/github/LICENCAS.md" "$build/files/share/doc/omegacompress/LICENCAS.md"
+install -Dm644 "$project/github/LICENSES.md" "$build/files/share/doc/omegacompress/LICENSES.md"
 printf '%s\n' "$version" > "$build/files/share/doc/omegacompress/BUILD_VERSION"
 
 flatpak build-finish --command=omegacompress \
