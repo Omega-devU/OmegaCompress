@@ -1,4 +1,4 @@
-import { resolveEffectivePackFormat } from "../api";
+import { resolveEffectivePackFormat, validArchiveVolumeSize } from "../api";
 import {
   AppLanguage,
   ArchiveFormat,
@@ -22,6 +22,7 @@ export interface CustomPackGroup {
   level: number;
   encrypt: boolean;
   password: string;
+  volumeSizeMiB: number | null;
   files: InputFileItem[];
 }
 
@@ -158,7 +159,7 @@ function customGroupKeyFromSpec(spec: CustomPackSpec): string {
   const stem = trimmed ? stripKnownArchiveExtension(trimmed) || trimmed : "__empty__";
   const level = clampPackLevelForFormat(spec.format, spec.level);
   const pwPart = spec.encrypt && spec.format !== "zst" ? `1:${spec.password ?? ""}` : "0";
-  return JSON.stringify([stem.toLowerCase(), spec.format, level, pwPart]);
+  return JSON.stringify([stem.toLowerCase(), spec.format, level, pwPart, spec.volumeSizeMiB]);
 }
 
 export function summarizeOutputPlan(
@@ -194,14 +195,27 @@ export function summarizeOutputPlan(
   const globalFormat = resolveEffectivePackFormat(packConfig);
   const globalLevel = clampPackLevelForFormat(globalFormat, packConfig.level);
   const globalName = stripKnownArchiveExtension(packConfig.archiveName) || "OmegaPack";
+  const globalVolumeSize = packConfig.mode === "advanced" ? packConfig.volumeSizeMiB ?? null : null;
 
   for (const file of files) {
     if (mediaAction(file, mediaConfig) === "skip") {
       continue;
     }
 
+    const explicit = advanced ? advancedConfig.fileOverrides[file.path] : undefined;
+    const customBlockId = explicit?.action === "custom_pack" ? explicit.customBlockId : undefined;
+    const customBlock = customBlockId ? advancedConfig.customBlocks?.[customBlockId] : undefined;
     let override: FileOutputOverride | undefined;
-    if (splitMode !== "none" && !detached.has(file.path)) {
+    if (customBlock) {
+      if (customBlock.action === "loose") {
+        override = { action: "separate" };
+      } else if (customBlock.action === "exclude") {
+        override = { action: "exclude" };
+      } else {
+        override = { action: "custom_pack", customPack: customBlock };
+      }
+      overrideCount += 1;
+    } else if (splitMode !== "none" && !detached.has(file.path)) {
       const block = getOutputBlock(file, splitMode, lang);
       const rule = advancedConfig.blockRules[block.key];
       usedBlocks.add(block.key);
@@ -214,7 +228,7 @@ export function summarizeOutputPlan(
         override = { action: "custom_pack", customPack: globalPackSpec(block.archiveName, packConfig) };
       }
     } else if (advanced) {
-      override = advancedConfig.fileOverrides[file.path];
+      override = explicit;
       if (splitMode !== "none") {
         detachedCount += 1;
         override ??= { action: "separate" };
@@ -265,6 +279,7 @@ export function summarizeOutputPlan(
       const level = clampPackLevelForFormat(format, spec.level);
       const encrypt = Boolean(spec.encrypt) && format !== "zst";
       const password = encrypt ? (spec.password ?? "") : "";
+      const volumeSizeMiB = spec.volumeSizeMiB === undefined ? globalVolumeSize : spec.volumeSizeMiB;
       const stem = stripKnownArchiveExtension(spec.archiveName) || spec.archiveName.trim();
       const normalizedSpec: CustomPackSpec = {
         archiveName: spec.archiveName,
@@ -272,8 +287,9 @@ export function summarizeOutputPlan(
         level,
         encrypt,
         password,
+        volumeSizeMiB,
       };
-      const key = customGroupKeyFromSpec(normalizedSpec);
+      const key = customBlock ? `custom-block:${customBlockId}` : customGroupKeyFromSpec(normalizedSpec);
       let group = customGroupMap.get(key);
       if (!group) {
         group = {
@@ -284,6 +300,7 @@ export function summarizeOutputPlan(
           level,
           encrypt,
           password,
+          volumeSizeMiB,
           files: [],
         };
         customGroupMap.set(key, group);
@@ -320,6 +337,9 @@ export function summarizeOutputPlan(
   }
   const usedFilenames = new Set<string>();
   if (mainPackFiles.length > 0) {
+    if (!validationError && globalVolumeSize != null && !validArchiveVolumeSize(globalVolumeSize)) {
+      validationError = { pt: "Informe um tamanho válido para os volumes.", en: "Enter a valid volume size." };
+    }
     const mainExt = containerExtensionForPlan(globalFormat, mainPackFiles.length);
     usedFilenames.add(`${globalName.toLowerCase()}.${mainExt}`);
   }
@@ -337,6 +357,13 @@ export function summarizeOutputPlan(
       validationError = {
         pt: `Digite uma senha para o pacote "${group.archiveName}".`,
         en: `Enter a password for custom archive "${group.archiveName}".`,
+      };
+      break;
+    }
+    if (group.volumeSizeMiB != null && !validArchiveVolumeSize(group.volumeSizeMiB)) {
+      validationError = {
+        pt: `Informe um tamanho válido para os volumes do pacote "${group.archiveName}".`,
+        en: `Enter a valid volume size for archive "${group.archiveName}".`,
       };
       break;
     }
@@ -383,5 +410,6 @@ export function buildCustomPackConfig(
     password: group.password,
     passwordConfirm: group.password,
     archiveName: group.archiveName,
+    volumeSizeMiB: group.volumeSizeMiB,
   };
 }

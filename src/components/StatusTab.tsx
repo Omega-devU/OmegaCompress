@@ -20,9 +20,10 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
+import { StatusTabViewState } from "../utils/entryGroups";
 import { useI18n } from "../i18n";
-import { FinalizeResult, OptimizedItemResult } from "../types";
+import { ArchiveOutputInfo, FinalizeResult, OptimizedItemResult } from "../types";
 import {
   formatBytes,
   formatPercentSaved,
@@ -63,6 +64,8 @@ interface StatusTabProps {
   onOpenFolder: (dirPath: string) => void;
   onGoToEntry: () => void;
   onResetForNewBatch: () => void;
+  viewState?: StatusTabViewState;
+  onChangeViewState?: Dispatch<SetStateAction<StatusTabViewState>>;
 }
 
 export function StatusTab({
@@ -86,13 +89,31 @@ export function StatusTab({
   onOpenFolder,
   onGoToEntry,
   onResetForNewBatch,
+  viewState,
+  onChangeViewState,
 }: StatusTabProps) {
   const { tr } = useI18n();
   const isRunning = stage === "media" || stage === "finalizing";
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [showErrorLogModal, setShowErrorLogModal] = useState(false);
-  const [query, setQuery] = useState("");
-  const [resultFilter, setResultFilter] = useState("all");
+  const [localQuery, setLocalQuery] = useState("");
+  const [localResultFilter, setLocalResultFilter] = useState("all");
+  const query = viewState ? viewState.query : localQuery;
+  const resultFilter = viewState ? viewState.resultFilter : localResultFilter;
+  const setQuery = (nextQuery: string) => {
+    if (onChangeViewState) {
+      onChangeViewState((prev) => ({ ...prev, query: nextQuery }));
+    } else {
+      setLocalQuery(nextQuery);
+    }
+  };
+  const setResultFilter = (nextFilter: string) => {
+    if (onChangeViewState) {
+      onChangeViewState((prev) => ({ ...prev, resultFilter: nextFilter }));
+    } else {
+      setLocalResultFilter(nextFilter);
+    }
+  };
   const [revealError, setRevealError] = useState(false);
   const search = query.trim().toLocaleLowerCase();
   const visibleResults = results.filter((item) => {
@@ -123,7 +144,7 @@ export function StatusTab({
   const clampedCurrentMediaPercent = Math.min(100, Math.max(0, currentMediaPercent));
 
   const finalItemsByPath = new Map(finalizeResult?.items.map((item) => [item.original_path, item]));
-  const archives =
+  const archives: ArchiveOutputInfo[] =
     finalizeResult?.archives && finalizeResult.archives.length > 0
       ? finalizeResult.archives
       : finalizeResult?.archive_path && finalizeResult.archive_size_bytes != null
@@ -136,6 +157,9 @@ export function StatusTab({
             },
           ]
         : [];
+  const volumeCountLabel = (count: number) => count === 1
+    ? tr("1 volume", "1 volume")
+    : tr(`${count} volumes`, `${count} volumes`);
   const archivePathSet = new Set(archives.map((a) => a.path));
   const archiveTotalBytes = archives.reduce((acc, a) => acc + a.size_bytes, 0);
   const nonArchivedFinalBytes = results.reduce((acc, r) => {
@@ -560,6 +584,11 @@ export function StatusTab({
                 <span className="truncate font-mono text-xs sm:text-sm">
                   {archives[0].path}
                 </span>
+                {archives[0].volume_count != null && (
+                  <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
+                    {volumeCountLabel(archives[0].volume_count)}
+                  </span>
+                )}
               </div>
             )}
 
@@ -582,6 +611,7 @@ export function StatusTab({
                         <div className="text-slate-500 dark:text-zinc-400">
                           {formatBytes(arc.size_bytes)} · {arc.item_count}{" "}
                           {arc.item_count === 1 ? tr("item", "item") : tr("itens", "items")}
+                          {arc.volume_count != null && ` · ${volumeCountLabel(arc.volume_count)}`}
                         </div>
                       </div>
                       <button
@@ -640,6 +670,8 @@ export function StatusTab({
               return (
                 <div
                   key={item.originalPath}
+                  data-context-file-path={finalItem?.final_path || item.originalPath}
+                  data-context-scope="status"
                   className="px-5 py-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-zinc-800/30"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
@@ -680,7 +712,7 @@ export function StatusTab({
                           <AlertCircle className="w-3.5 h-3.5" />
                           {finalItem
                             ? tr("Conversão falhou · original usado", "Conversion failed · original used")
-                            : tr("Falha na otimização", "Optimization failed")}
+                            : tr("Falha na otimização · original mantido na origem", "Optimization failed · original kept at source")}
                         </span>
                       )}
 
@@ -711,7 +743,7 @@ export function StatusTab({
                       <button type="button" onClick={() => {
                         setRevealError(false);
                         revealItemInDir(finalItem.final_path).catch(() => setRevealError(true));
-                      }} className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-800 underline dark:text-emerald-300">
+                      }} className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-800 underline hover:text-emerald-700 dark:text-emerald-300 dark:hover:text-emerald-200 cursor-pointer">
                         <FolderOpen className="h-3.5 w-3.5" /> {tr("Mostrar na pasta", "Show in folder")}
                       </button>
                     )}

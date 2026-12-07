@@ -3,7 +3,7 @@ use tokio::sync::OnceCell;
 
 use crate::media::MediaError;
 
-const CANDIDATE_GPU_ENCODERS: [&str; 7] = [
+const CANDIDATE_GPU_ENCODERS: [&str; 12] = [
     "av1_nvenc",
     "av1_qsv",
     "av1_amf",
@@ -11,6 +11,11 @@ const CANDIDATE_GPU_ENCODERS: [&str; 7] = [
     "hevc_nvenc",
     "hevc_qsv",
     "hevc_amf",
+    "h264_nvenc",
+    "h264_qsv",
+    "h264_amf",
+    "vp9_qsv",
+    "vp9_vaapi",
 ];
 
 static VAAPI_RENDER_NODE: OnceLock<String> = OnceLock::new();
@@ -78,9 +83,9 @@ async fn probe_gpu_encoders(_app: &tauri::AppHandle) -> Result<Vec<String>, Medi
     let mut working = Vec::new();
 
     for encoder in candidates {
-        if encoder == "av1_vaapi" {
+        if encoder.ends_with("_vaapi") {
             #[cfg(target_os = "linux")]
-            if probe_vaapi_render_nodes(&ffmpeg_bin).await {
+            if probe_vaapi_render_nodes(&ffmpeg_bin, &encoder).await {
                 working.push(encoder);
             }
             continue;
@@ -117,7 +122,7 @@ async fn probe_encoder(
 }
 
 #[cfg(target_os = "linux")]
-async fn probe_vaapi_render_nodes(ffmpeg: &std::path::Path) -> bool {
+async fn probe_vaapi_render_nodes(ffmpeg: &std::path::Path, encoder: &str) -> bool {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return false;
     };
@@ -129,7 +134,7 @@ async fn probe_vaapi_render_nodes(ffmpeg: &std::path::Path) -> bool {
     nodes.sort_unstable();
     for node in nodes {
         let Some(path) = node.to_str() else { continue };
-        if probe_encoder(ffmpeg, "av1_vaapi", vaapi_device_args(Some(path)).to_vec(),
+        if probe_encoder(ffmpeg, encoder, vaapi_device_args(Some(path)).to_vec(),
                          &["-vf", "format=nv12,hwupload"]).await {
             let _ = VAAPI_RENDER_NODE.set(path.to_string());
             return true;
@@ -171,6 +176,11 @@ mod tests {
  V....D hevc_nvenc           NVIDIA NVENC hevc encoder (codec hevc)
  V..... hevc_qsv             HEVC (Intel Quick Sync Video acceleration) (codec hevc)
  V....D hevc_amf             AMD AMF HEVC encoder (codec hevc)
+ V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)
+ V..... h264_qsv             H.264 (Intel Quick Sync Video acceleration) (codec h264)
+ V....D h264_amf             AMD AMF H.264 Encoder (codec h264)
+ V..... vp9_qsv              VP9 (Intel Quick Sync Video acceleration) (codec vp9)
+ V....D vp9_vaapi            VA-API VP9 encoder (codec vp9)
  V....D libvpx-vp9           libvpx VP9 (codec vp9)
  A....D libopus              libopus Opus (codec opus)
 "#;
@@ -178,6 +188,7 @@ mod tests {
         if !cfg!(feature = "public-edition") {
             expected.extend(["hevc_nvenc", "hevc_qsv", "hevc_amf"]);
         }
+        expected.extend(["h264_nvenc", "h264_qsv", "h264_amf", "vp9_qsv", "vp9_vaapi"]);
         assert_eq!(parse_compiled_gpu_encoders(sample), expected);
     }
 

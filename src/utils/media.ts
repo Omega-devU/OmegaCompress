@@ -3,6 +3,7 @@ import {
   ArchivePackConfig,
   BatchEstimate,
   InputFileItem,
+  ImageCodecChoice,
   ImageScaleMode,
   MediaConfig,
   ProbeResult,
@@ -29,11 +30,37 @@ export function imageExceedsPixelCeiling(item: InputFileItem, limit: number | nu
     && (probeMediaDimensions(item.probe)?.longSide ?? 0) > limit;
 }
 
+export function defaultImageSpeedForCodec(_codec?: ImageCodecChoice): number {
+  return 6;
+}
+
+export function isAnimatedImageItem(item: InputFileItem): boolean {
+  if (item.probe.category !== "Image") return false;
+  if (item.probe.streams.some((s) => s.codec_type === "video" && (s.nb_frames ?? 0) > 1)) {
+    return true;
+  }
+  const fmt = (item.probe.format_name ?? "").toLowerCase();
+  if (fmt.split(",").some((t) => t.trim() === "apng" || t.trim().endsWith("_anim"))) {
+    return true;
+  }
+  const ext = getLowerExtension(item.path);
+  const allUnknownFrames = item.probe.streams.every((s) => s.nb_frames == null);
+  return (
+    allUnknownFrames &&
+    ["gif", "webp", "avif", "apng", "jxl"].includes(ext) &&
+    (item.probe.duration_s ?? 0) > 0.05
+  );
+}
+
 export function getLowerExtension(path: string): string {
   const dot = path.lastIndexOf(".");
   const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   if (dot <= slash || dot === path.length - 1) return "";
   return path.slice(dot + 1).toLowerCase();
+}
+
+export function supportsAnimatedImageControls(item: InputFileItem): boolean {
+  return ["gif", "webp", "avif"].includes(getLowerExtension(item.path)) && isAnimatedImageItem(item);
 }
 
 export function isAlreadyOptimizedImageFormat(item: InputFileItem): boolean {
@@ -85,7 +112,7 @@ export function isImageConvertibleForConfig(
   const fmt = (item.probe.format_name ?? "").toLowerCase();
   const isGif = ext === "gif" || fmt.split(",").some((t) => t.trim() === "gif");
   if (isGif) {
-    return (imageOpts.codec ?? "avif") === "avif";
+    return ["avif", "webp"].includes(imageOpts.codec ?? "avif");
   }
   const animated = item.probe.streams.some(s => s.codec_type === "video" && (s.nb_frames ?? 0) > 1);
   if (animated && (ext === "avif" && imageOpts.codec === "jpeg" ||
@@ -110,12 +137,22 @@ export function keepsEfficientMedia(item: InputFileItem, config: MediaConfig): b
   if (config.fileOverrides?.[item.path]?.[key] || !config[key].enabled || config[key].stripMetadata ||
       Object.values(config[key].metadataOverrides).some((value) => value.trim())) return false;
   if (category === "Image") {
-    return (config.image.scaleMode ?? "Original") === "Original" &&
-      config.image.codec !== "png" && !config.image.avifLossless && hasEfficientPhotoDensity(item.probe);
+    const denoiseActive =
+      config.mode === "advanced" && (config.image.denoise ?? "off") !== "off";
+    return (
+      !denoiseActive &&
+      !(supportsAnimatedImageControls(item) && (config.image.maxAnimationFps != null || config.image.animationDeflicker)) &&
+      (config.image.scaleMode ?? "Original") === "Original" &&
+      config.image.codec !== "png" &&
+      !config.image.avifLossless &&
+      hasEfficientPhotoDensity(item.probe)
+    );
   }
   if (category === "Video" &&
       (config.video.scaleMode !== "Original" || config.video.maxFps != null ||
        config.video.rateMode === "vbr" || config.video.outputContainer !== "auto")) return false;
+  if (category === "Audio" && config.audio.mono &&
+      item.probe.streams.some((stream) => stream.codec_type === "audio" && stream.channels !== 1)) return false;
   return hasEfficientBitrate(item.probe);
 }
 
@@ -378,7 +415,14 @@ export function computeSuggestedVideoVbrKbps(
   const safeFps = Math.max(15, Math.min(120, outputFps || 30));
   const resFactor = Math.pow(safeLong / 1920, 1.72);
   const fpsFactor = Math.pow(safeFps / 30, 0.62);
-  const codecFactor = codecFamily === "av1" ? 0.78 : codecFamily === "vp9" ? 0.94 : 1.0;
+  const codecFactor =
+    codecFamily === "av1"
+      ? 0.78
+      : codecFamily === "vp9"
+        ? 0.94
+        : codecFamily === "h264"
+          ? 1.32
+          : 1.0;
 
   let target = 2500 * resFactor * fpsFactor * codecFactor;
   if (sourceKbps != null && sourceKbps > 0) {
@@ -419,9 +463,19 @@ export function defaultCrf(
   isUsingGpu = false,
   outputLongSide = 1920,
 ) {
-  const rfMin = codec === "vp9" ? 30 : codec === "hevc" ? 20 : 28;
-  const rfMax = codec === "vp9" ? 42 : codec === "hevc" ? 36 : isUsingGpu ? 40 : 48;
-  const base1080 = codec === "hevc" ? 28 : codec === "vp9" ? 36 : isUsingGpu ? 34 : 40;
+  const rfMin = codec === "vp9" ? 30 : codec === "hevc" ? 20 : codec === "h264" ? 18 : 28;
+  const rfMax =
+    codec === "vp9"
+      ? 42
+      : codec === "hevc"
+        ? 36
+        : codec === "h264"
+          ? 32
+          : isUsingGpu
+            ? 40
+            : 48;
+  const base1080 =
+    codec === "hevc" ? 28 : codec === "h264" ? 24 : codec === "vp9" ? 36 : isUsingGpu ? 34 : 40;
   const offset = videoResolutionCrfOffset(outputLongSide);
   return Math.min(rfMax, Math.max(rfMin, base1080 + offset));
 }
@@ -586,5 +640,160 @@ export function estimateFinalOutputRange(
     origBytes,
     minBytes,
     maxBytes: Math.max(minBytes, maxBytes),
+  };
+}
+
+export function formatVideoCodecLabel(codecName?: string | null): string | null {
+  const norm = codecName?.trim().toLowerCase();
+  if (!norm) return null;
+  switch (norm) {
+    case "h264":
+    case "avc":
+    case "avc1":
+      return "H.264";
+    case "hevc":
+    case "h265":
+    case "hev1":
+    case "hvc1":
+      return "H.265 / HEVC";
+    case "av1":
+    case "av01":
+      return "AV1";
+    case "vp9":
+      return "VP9";
+    case "vp8":
+      return "VP8";
+    case "mpeg4":
+      return "MPEG-4";
+    case "mpeg2video":
+      return "MPEG-2";
+    case "mpeg1video":
+      return "MPEG-1";
+    case "prores":
+      return "ProRes";
+    case "mjpeg":
+      return "MJPEG";
+    case "theora":
+      return "Theora";
+    case "vc1":
+      return "VC-1";
+    default:
+      return codecName!.trim().toUpperCase();
+  }
+}
+
+export interface VideoPresetSpec {
+  min: number;
+  max: number;
+  defaultPreset: number;
+  isVp9: boolean;
+  presetLabels: Record<number, string>;
+  tooltipPt: string;
+  tooltipEn: string;
+}
+
+export function getVideoPresetSpec(
+  codecFamily: VideoCodecFamily,
+  isUsingGpu: boolean,
+  activeGpuEncoder?: string | null,
+  outputLongSide?: number | null,
+): VideoPresetSpec {
+  if (codecFamily === "vp9" && !isUsingGpu) {
+    return {
+      min: 2,
+      max: 4,
+      defaultPreset: 4,
+      isVp9: true,
+      presetLabels: { 2: "cpu-used 2", 3: "cpu-used 3", 4: "cpu-used 4" },
+      tooltipPt:
+        "Controla a velocidade da CPU (VP9 · cpu-used):\n2: mais lento e menor arquivo\n3: intermediário\n4: equilibrado / mais rápido (padrão)",
+      tooltipEn:
+        "Controls CPU speed (VP9 · cpu-used):\n2: slower & smaller file\n3: intermediate\n4: balanced / faster (default)",
+    };
+  }
+
+  if (isUsingGpu) {
+    const enc = activeGpuEncoder ?? "";
+    if (enc.includes("_amf")) {
+      return {
+        min: 5,
+        max: 8,
+        defaultPreset: 7,
+        isVp9: false,
+        presetLabels: { 5: "high_quality", 6: "quality", 7: "balanced", 8: "speed" },
+        tooltipPt:
+          "Controla a qualidade/velocidade da GPU AMD (AMF):\n5: high_quality · 6: quality\n7: balanced (padrão)\n8: speed (mais rápido)",
+        tooltipEn:
+          "Controls AMD GPU quality/speed (AMF):\n5: high_quality · 6: quality\n7: balanced (default)\n8: speed (fastest)",
+      };
+    }
+    if (enc.includes("_qsv")) {
+      return {
+        min: 5,
+        max: 9,
+        defaultPreset: 7,
+        isVp9: false,
+        presetLabels: { 5: "slower", 6: "slow", 7: "medium", 8: "fast", 9: "veryfast" },
+        tooltipPt:
+          "Controla o preset da GPU Intel (QSV):\n5: slower · 6: slow\n7: medium (padrão)\n8: fast · 9: veryfast",
+        tooltipEn:
+          "Controls Intel GPU preset (QSV):\n5: slower · 6: slow\n7: medium (default)\n8: fast · 9: veryfast",
+      };
+    }
+    if (enc.includes("_vaapi")) {
+      return {
+        min: 5,
+        max: 9,
+        defaultPreset: 7,
+        isVp9: false,
+        presetLabels: {},
+        tooltipPt:
+          "No encoder Linux (VAAPI), o driver controla a velocidade diretamente e não usa presets como p7–p3.",
+        tooltipEn:
+          "On Linux VAAPI, the GPU driver controls encoding speed directly without presets like p7–p3.",
+      };
+    }
+    return {
+      min: 5,
+      max: 9,
+      defaultPreset: 7,
+      isVp9: false,
+      presetLabels: { 5: "p7", 6: "p6", 7: "p5", 8: "p4", 9: "p3" },
+      tooltipPt:
+        "Controla o preset da GPU NVIDIA (NVENC):\n5: p7 (mais lento e menor arquivo) · 6: p6\n7: p5 (padrão)\n8: p4 · 9: p3 (mais rápido)",
+      tooltipEn:
+        "Controls NVIDIA GPU preset (NVENC):\n5: p7 (slowest & smallest) · 6: p6\n7: p5 (default)\n8: p4 · 9: p3 (fastest)",
+    };
+  }
+
+  if (codecFamily === "hevc" || codecFamily === "h264") {
+    const label = codecFamily === "hevc" ? "H.265 · libx265" : "H.264 · libx264";
+    return {
+      min: 5,
+      max: 9,
+      defaultPreset: 7,
+      isVp9: false,
+      presetLabels: { 5: "slower", 6: "slow", 7: "medium", 8: "fast", 9: "faster" },
+      tooltipPt: `Controla o preset da CPU (${label}):\n5: slower · 6: slow\n7: medium (equilibrado / padrão)\n8: fast · 9: faster (mais rápido)`,
+      tooltipEn: `Controls CPU preset (${label}):\n5: slower · 6: slow\n7: medium (balanced / default)\n8: fast · 9: faster (fastest)`,
+    };
+  }
+
+  const svtDefault =
+    outputLongSide != null && outputLongSide > 0 && outputLongSide < 1760 ? 5 : 6;
+  return {
+    min: 4,
+    max: 9,
+    defaultPreset: svtDefault,
+    isVp9: false,
+    presetLabels: {},
+    tooltipPt:
+      outputLongSide != null
+        ? `Controla o preset da CPU (AV1 · SVT-AV1 4.3):\n4: mais lento e menor arquivo\n${svtDefault}: equilibrado sugerido (${svtDefault === 5 ? "≤ 720p" : "≥ 1080p"})\n9: mais rápido`
+        : "Controla o preset da CPU (AV1 · SVT-AV1 4.3):\n4: mais lento e menor arquivo\n5: equilibrado p/ ≤ 720p · 6: equilibrado p/ ≥ 1080p (padrão)\n9: mais rápido",
+    tooltipEn:
+      outputLongSide != null
+        ? `Controls CPU preset (AV1 · SVT-AV1 4.3):\n4: slowest & smallest file\n${svtDefault}: recommended balanced (${svtDefault === 5 ? "≤ 720p" : "≥ 1080p"})\n9: fastest`
+        : "Controls CPU preset (AV1 · SVT-AV1 4.3):\n4: slowest & smallest file\n5: balanced for ≤ 720p · 6: balanced for ≥ 1080p (default)\n9: fastest",
   };
 }

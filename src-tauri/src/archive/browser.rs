@@ -128,6 +128,10 @@ struct CachedTar {
 }
 
 fn cached_tar(bin: &Path, archive: &Path, job: &ExtractionJob) -> Result<Arc<(TempDir, PathBuf)>, ArchiveError> {
+    if archive.extension().is_some_and(|ext| ext == "001") {
+        // The cache keys one file. Any member of this volume set could change.
+        return Ok(Arc::new(decompress_zst_to_temp_tar(bin, archive, job)?));
+    }
     const MAX_CACHED_TAR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let path = archive.canonicalize()?;
     let metadata = std::fs::metadata(&path)?;
@@ -357,12 +361,13 @@ fn is_password_failure(combined_output: &str) -> bool {
         || lower.contains("break signaled")
 }
 
+fn logical_archive_name(path: &Path) -> &str {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    name.strip_suffix(".001").unwrap_or(name)
+}
+
 fn is_tar_zst(path: &Path) -> bool {
-    let lower = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let lower = logical_archive_name(path).to_ascii_lowercase();
     lower.ends_with(".tar.zst")
         || lower.ends_with(".tar.zstd")
         || lower.ends_with(".tzst")
@@ -370,11 +375,7 @@ fn is_tar_zst(path: &Path) -> bool {
 }
 
 fn is_plain_zst(path: &Path) -> bool {
-    let lower = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let lower = logical_archive_name(path).to_ascii_lowercase();
     (lower.ends_with(".zst") || lower.ends_with(".zstd")) && !is_tar_zst(path)
 }
 
@@ -514,13 +515,18 @@ fn inspect_archive_for_job(
 
     let mut listing = parse_7z_slt(&archive_path.to_string_lossy(), &stdout_str);
     if is_plain_zst(archive_path) && listing.entries.is_empty() {
-        let archive_name = archive_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("arquivo.zst");
-        let inner_name = strip_zst_suffix(archive_name);
-        let disk_size = std::fs::metadata(archive_path)?.len();
-        let uncompressed_size = parse_zst_uncompressed_size(&stdout_str);
+        let inner_name = strip_zst_suffix(logical_archive_name(archive_path));
+        let split = archive_path.extension().is_some_and(|ext| ext == "001");
+        let split_size = stdout_str.lines().find_map(|line|
+            line.strip_prefix("Total Physical Size = ").and_then(|size| size.trim().parse().ok())
+        );
+        let disk_size = split_size.unwrap_or(std::fs::metadata(archive_path)?.len());
+        let file_details = if split {
+            stdout_str.split_once("----------").map_or("", |(_, details)| details)
+        } else {
+            stdout_str.as_ref()
+        };
+        let uncompressed_size = parse_zst_uncompressed_size(file_details);
 
         listing.entries.push(ArchiveEntry {
             path: inner_name.clone(),
@@ -1112,6 +1118,7 @@ Method = ZSTD:v1.5,l7 7zAES:19
                 password: Some("Pw!123".into()),
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
             |_| {},
         )

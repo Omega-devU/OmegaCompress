@@ -15,14 +15,15 @@ use tokio::task::JoinSet;
 use crate::media::encoder::{
     animated_avif_command, audio_output_ext, build_audio_ffmpeg_args,
     build_flac_picture_block_b64, build_image_args_with_scale,
-    build_static_image_decode_png_args, build_video_ffmpeg_args_with_pass_and_upscale,
-    build_video_ffmpeg_args_with_upscale, detect_cover_mime, image_output_ext,
-    needs_intermediate_png_for_image, parse_ffmpeg_progress_line, supports_cpu_two_pass_vbr,
-    video_output_ext_for_video_options, TwoPassMode,
+    build_static_image_decode_png_args_with_denoise,
+    build_video_ffmpeg_args_with_pass_and_upscale, build_video_ffmpeg_args_with_upscale,
+    detect_cover_mime, image_output_ext, needs_intermediate_png_for_image,
+    parse_ffmpeg_progress_line, supports_cpu_two_pass_vbr, video_output_ext_for_video_options,
+    TwoPassMode,
 };
 use crate::media::encoder::{MediaProgressEvent, OpusCoverInput};
 use crate::media::estimate::{
-    is_animated_gif, is_optimizable_probed_image, AudioCodec, ImageCodec,
+    is_animated_gif, is_optimizable_probed_image, AudioCodec, ImageCodec, ImageDenoiseLevel,
     MediaCompressionOptions, VideoCodec,
 };
 use crate::media::probe::{
@@ -266,7 +267,9 @@ async fn wait_for_cancel_signal(rx: &mut watch::Receiver<bool>) {
 /// - libvpx-vp9: ~8.2% Pass 1 / 91.8% Pass 2
 fn two_pass_analysis_share(codec: VideoCodec) -> f64 {
     match codec {
-        VideoCodec::Av1Cpu | VideoCodec::HevcCpu => 55.0,
+        VideoCodec::Av1Cpu => 35.0,
+        VideoCodec::HevcCpu => 50.0,
+        VideoCodec::H264Cpu => 35.0,
         VideoCodec::Vp9 => 10.0,
         _ => 40.0,
     }
@@ -620,6 +623,10 @@ fn gpu_to_cpu_video_codec(codec: VideoCodec) -> Option<VideoCodec> {
         VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf => {
             Some(VideoCodec::HevcCpu)
         }
+        VideoCodec::H264Nvenc | VideoCodec::H264Qsv | VideoCodec::H264Amf => {
+            Some(VideoCodec::H264Cpu)
+        }
+        VideoCodec::Vp9Qsv | VideoCodec::Vp9Vaapi => Some(VideoCodec::Vp9),
         _ => None,
     }
 }
@@ -794,6 +801,11 @@ async fn process_single_item_inner(
                     | VideoCodec::HevcNvenc
                     | VideoCodec::HevcQsv
                     | VideoCodec::HevcAmf
+                    | VideoCodec::H264Nvenc
+                    | VideoCodec::H264Qsv
+                    | VideoCodec::H264Amf
+                    | VideoCodec::Vp9Qsv
+                    | VideoCodec::Vp9Vaapi
             );
             if eff_video.codec == VideoCodec::Av1Cpu && eff_video.max_fps.is_none()
                 && probe.info.primary_video_stream().and_then(|s|s.fps).is_some_and(|fps|fps > 240.0) {
@@ -1028,7 +1040,19 @@ async fn process_single_item_inner(
                     );
                     let mut cpu_opts = eff_video.clone();
                     cpu_opts.codec = cpu_codec;
-                    cpu_opts.preset = Some(cpu_opts.preset.unwrap_or(7).clamp(5, 9));
+                    let (min_preset, default_preset) = if cpu_codec == VideoCodec::Av1Cpu {
+                        (
+                            crate::media::encoder::SVT_AV1_MIN_PRESET,
+                            crate::media::encoder::svt_av1_default_preset_for_output(
+                                &probe.info,
+                                cpu_opts.scale,
+                                opts.allow_upscale,
+                            ),
+                        )
+                    } else {
+                        (5, 7)
+                    };
+                    cpu_opts.preset = Some(cpu_opts.preset.unwrap_or(default_preset).clamp(min_preset, 9));
                     let cpu_args = build_video_ffmpeg_args_with_upscale(
                         &probe.info,
                         &temp_str,
@@ -1138,6 +1162,7 @@ async fn process_single_item_inner(
             let out_ext = audio_output_ext(eff_audio.codec);
             let temp_path = make_temp_path(&probe.info.path, temp_dir, out_ext);
             let temp_str = temp_path.to_string_lossy().into_owned();
+            let source_duration = super::estimate::audio_output_source_duration(&probe.info, eff_audio);
 
             let (opus_cover, meta_tmp, cover_lost) =
                 if eff_audio.codec == AudioCodec::Opus && !eff_audio.strip_metadata {
@@ -1153,7 +1178,7 @@ async fn process_single_item_inner(
                 "ffmpeg",
                 &args,
                 &probe.info.path,
-                probe.info.duration_s,
+                source_duration,
                 true,
                 tracker,
                 opts.cpu_threads,
@@ -1206,7 +1231,7 @@ async fn process_single_item_inner(
                 probe.info.size_bytes,
                 temp_size,
                 exit_ok,
-                probe.info.duration_s,
+                source_duration,
                 new_dur,
                 true,
                 opts.allow_larger,
@@ -1225,9 +1250,14 @@ async fn process_single_item_inner(
                         .find(|s| s.codec_type.eq_ignore_ascii_case("audio"))
                         .and_then(|s| s.channels)
                         .is_some_and(|ch| ch > 2);
+                    let has_multiple_tracks = probe.info.streams.iter()
+                        .filter(|s| s.codec_type.eq_ignore_ascii_case("audio"))
+                        .nth(1).is_some();
                     let notice = if cover_lost {
                         Some(WARNING_COVER_LOST.to_string())
-                    } else if eff_audio.codec == AudioCodec::Mp3 && had_multichannel {
+                    } else if eff_audio.codec == AudioCodec::Mp3 && has_multiple_tracks {
+                        Some("mp3_first_track_only".to_string())
+                    } else if eff_audio.codec == AudioCodec::Mp3 && had_multichannel && !eff_audio.mono {
                         Some("mp3_multichannel_downmix".to_string())
                     } else {
                         None
@@ -1280,7 +1310,7 @@ async fn process_single_item_inner(
             if !eff_image.enabled {
                 return build_kept_original_item(probe, OptimizationStatus::Passthrough, None, None);
             }
-            let is_anim_gif_to_avif = eff_image.codec == ImageCodec::Avif
+            let is_anim_gif = matches!(eff_image.codec, ImageCodec::Avif | ImageCodec::Webp)
                 && is_animated_gif(&probe.info.path, &probe.info.format_name);
             let anim_avif_ord = animated_avif_stream_ordinal(&probe.info);
             let is_anim_webp = is_animated_webp_file(Path::new(&probe.info.path));
@@ -1300,10 +1330,12 @@ async fn process_single_item_inner(
             let temp_path = make_temp_path(&probe.info.path, temp_dir, out_ext);
             let temp_str = temp_path.to_string_lossy().into_owned();
 
-            if is_anim_webp || is_anim_gif_to_avif {
+            let uses_frame_plan = is_anim_webp || is_anim_gif
+                || (anim_avif_ord.is_some() && eff_image.transforms_animation());
+            if uses_frame_plan {
                 let result = async {
-                    let plan = super::animation::prepare_async(&probe.info.path, &temp_path,
-                        eff_image, target_dims, None, is_processing_cancelled).await?;
+                    let plan = super::animation::prepare_async(&probe.info, &temp_path,
+                        eff_image, target_dims, None, opts.cpu_threads, is_processing_cancelled).await?;
                     for spec in &plan.commands {
                         let run = run_sidecar_monitored(app, spec.sidecar, &spec.args, &probe.info.path,
                             None, false, tracker, opts.cpu_threads).await?;
@@ -1326,16 +1358,27 @@ async fn process_single_item_inner(
                 }
             } else {
                 let is_anim_avif = anim_avif_ord.is_some();
+                let effective_denoise = if eff_image.avif_lossless || eff_image.codec == ImageCodec::Png {
+                    ImageDenoiseLevel::Off
+                } else {
+                    eff_image.denoise
+                };
                 let mut inter_png_path: Option<PathBuf> = None;
-                let use_inter_png = !is_anim_gif_to_avif
+                let use_inter_png = !is_anim_gif
                     && !is_anim_avif
                     && (needs_intermediate_png_for_image(&probe.info.path, eff_image.codec)
-                        || (eff_image.codec == ImageCodec::Avif && target_dims.is_some()));
+                        || (eff_image.codec == ImageCodec::Avif && target_dims.is_some())
+                        || (effective_denoise != ImageDenoiseLevel::Off
+                            && matches!(eff_image.codec, ImageCodec::Avif | ImageCodec::Webp)));
                 let effective_in = if use_inter_png {
                     let inter = make_temp_path(&probe.info.path, temp_dir, "png");
                     let inter_str = inter.to_string_lossy().into_owned();
-                    let dec_args =
-                        build_static_image_decode_png_args(&probe.info, &inter_str, target_dims);
+                    let dec_args = build_static_image_decode_png_args_with_denoise(
+                        &probe.info,
+                        &inter_str,
+                        target_dims,
+                        effective_denoise,
+                    );
                     let dec_run = match run_sidecar_monitored(
                         app,
                         "ffmpeg",
@@ -1400,7 +1443,27 @@ async fn process_single_item_inner(
                 };
 
                 let spec = if let Some(ord) = anim_avif_ord {
-                    animated_avif_command(&probe.info, ord, &temp_str, eff_image, target_dims)
+                    let plays = if eff_image.codec == ImageCodec::Avif {
+                        let source = PathBuf::from(&probe.info.path);
+                        let timing = tokio::task::spawn_blocking(move || {
+                            super::animation_timing::read_avif_timing(&source)
+                        }).await.map_err(std::io::Error::other).and_then(|result| result);
+                        match timing {
+                            Ok(Some(timing)) if timing.plays <= i32::MAX as u32 => Some(timing.plays),
+                            other => {
+                                let reason = match other {
+                                    Ok(Some(_)) => "Repetições excedem o limite do codificador AVIF".to_owned(),
+                                    Ok(None) => "Tempos dos quadros AVIF indisponíveis".to_owned(),
+                                    Err(error) => error.to_string(),
+                                };
+                                let detail = record_media_failure("media::animation", &probe.info.path,
+                                    "animation-timing", &[], None, &reason, "");
+                                return build_kept_original_item(probe, OptimizationStatus::Failed,
+                                    Some(BADGE_FAILED.into()), Some(detail));
+                            }
+                        }
+                    } else { None };
+                    animated_avif_command(&probe.info, ord, &temp_str, eff_image, target_dims, plays)
                 } else {
                     let rem_scale = if use_inter_png { None } else { target_dims };
                     build_image_args_with_scale(&effective_in, &temp_str, &eff_image, rem_scale)
@@ -1412,7 +1475,7 @@ async fn process_single_item_inner(
                     &spec.args,
                     &probe.info.path,
                     probe.info.duration_s,
-                    is_anim_gif_to_avif || is_anim_avif,
+                    is_anim_gif || is_anim_avif,
                     tracker,
                     opts.cpu_threads,
                 )
@@ -1450,6 +1513,22 @@ async fn process_single_item_inner(
                     let detail = record_media_failure("media::image", &probe.info.path, spec.sidecar,
                         &spec.args, run.exit_code, "Falha no codificador", &run.stderr);
                     return build_kept_original_item(probe, OptimizationStatus::Failed, Some(BADGE_FAILED.into()), Some(detail));
+                }
+            }
+
+            if !uses_frame_plan && anim_avif_ord.is_some() && matches!(eff_image.codec, ImageCodec::Webp | ImageCodec::Png) {
+                let source = PathBuf::from(&probe.info.path);
+                let output = temp_path.clone();
+                let codec = eff_image.codec;
+                let timing_result = tokio::task::spawn_blocking(move || {
+                    super::animation_timing::restore_avif_timing(&source, &output, codec)
+                }).await.map_err(std::io::Error::other).and_then(|result| result);
+                if let Err(error) = timing_result {
+                    let _ = tokio::fs::remove_file(&temp_path).await;
+                    let detail = record_media_failure("media::animation", &probe.info.path,
+                        "animation-timing", &[], None, &error.to_string(), "");
+                    return build_kept_original_item(probe, OptimizationStatus::Failed,
+                        Some(BADGE_FAILED.into()), Some(detail));
                 }
             }
 
@@ -1812,6 +1891,7 @@ mod tests {
             audio_bitrate_kbps: None,
         };
         let aopts = AudioOptions {
+            mono: false,
             enabled: true,
             codec: AudioCodec::Opus,
             tier: QualityTier::Medium,
@@ -1918,7 +1998,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: crate::media::probe::ScaleMode::Original,
             },
@@ -1938,7 +2021,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: crate::media::probe::ScaleMode::Original,
             },
@@ -1959,7 +2045,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: crate::media::probe::ScaleMode::Original,
             },
@@ -1984,7 +2073,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: crate::media::probe::ScaleMode::Original,
             },
@@ -2192,7 +2284,10 @@ mod tests {
             metadata_overrides: Default::default(),
             quality: Some(70),
             avif_lossless: false,
+            animation: Default::default(),
             png_color_bits: None,
+            speed: None,
+            denoise: ImageDenoiseLevel::Off,
             keep_optimized_formats: true,
             scale: crate::media::probe::ScaleMode::Original,
         };
@@ -2281,8 +2376,142 @@ mod tests {
 
     #[test]
     fn two_pass_progress_shares_reflect_real_encoder_ratios() {
-        assert_eq!(two_pass_analysis_share(VideoCodec::Av1Cpu), 55.0);
-        assert_eq!(two_pass_analysis_share(VideoCodec::HevcCpu), 55.0);
+        assert_eq!(two_pass_analysis_share(VideoCodec::Av1Cpu), 35.0);
+        assert_eq!(two_pass_analysis_share(VideoCodec::HevcCpu), 50.0);
         assert_eq!(two_pass_analysis_share(VideoCodec::Vp9), 10.0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn real_sidecar_image_denoise_and_speed_execute_cleanly() {
+        use crate::media::encoder::{
+            build_image_args, build_static_image_decode_png_args_with_denoise,
+        };
+        use crate::media::estimate::ImageDenoiseLevel;
+        use crate::media::probe::{parse_ffprobe_json, ScaleMode};
+        use std::process::Command;
+
+        let bin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        let ffmpeg = bin_dir.join("ffmpeg-x86_64-pc-windows-msvc.exe");
+        let ffprobe = bin_dir.join("ffprobe-x86_64-pc-windows-msvc.exe");
+        let avifenc = bin_dir.join("avifenc-x86_64-pc-windows-msvc.exe");
+        let cwebp = bin_dir.join("cwebp-x86_64-pc-windows-msvc.exe");
+        if !ffmpeg.exists() || !ffprobe.exists() || !avifenc.exists() || !cwebp.exists() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_png = tmp.path().join("src_noisy.png");
+        let dn_png = tmp.path().join("dn_static.png");
+        let out_avif = tmp.path().join("out_s5.avif");
+        let out_webp = tmp.path().join("out_m4.webp");
+
+        let gen = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=1:duration=1",
+                "-frames:v",
+                "1",
+                src_png.to_str().unwrap(),
+            ])
+            .output()
+            .expect("generate src png");
+        assert!(
+            gen.status.success(),
+            "png gen failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+
+        let pr = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                src_png.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ffprobe src png");
+        assert!(pr.status.success());
+        let src_info = parse_ffprobe_json(
+            src_png.to_str().unwrap(),
+            &String::from_utf8_lossy(&pr.stdout),
+        )
+        .unwrap();
+
+        let dn_args = build_static_image_decode_png_args_with_denoise(
+            &src_info,
+            dn_png.to_str().unwrap(),
+            None,
+            ImageDenoiseLevel::Light,
+        );
+        let dn_run = Command::new(&ffmpeg).args(&dn_args).output().expect("run bilateral denoise");
+        assert!(
+            dn_run.status.success(),
+            "static bilateral denoise failed: {}",
+            String::from_utf8_lossy(&dn_run.stderr)
+        );
+        assert!(std::fs::metadata(&dn_png).unwrap().len() > 0);
+
+        let avif_spec = build_image_args(
+            dn_png.to_str().unwrap(),
+            out_avif.to_str().unwrap(),
+            &ImageOptions {
+                enabled: true,
+                codec: ImageCodec::Avif,
+                tier: QualityTier::Medium,
+                strip_metadata: false,
+                metadata_overrides: Default::default(),
+                quality: Some(78),
+                avif_lossless: false,
+                animation: Default::default(),
+                png_color_bits: None,
+                speed: Some(5),
+                denoise: ImageDenoiseLevel::Light,
+                keep_optimized_formats: true,
+                scale: ScaleMode::Original,
+            },
+        );
+        let avif_run = Command::new(&avifenc).args(&avif_spec.args).output().expect("run avifenc");
+        assert!(
+            avif_run.status.success(),
+            "avifenc speed 5 failed: {}",
+            String::from_utf8_lossy(&avif_run.stderr)
+        );
+        assert!(std::fs::metadata(&out_avif).unwrap().len() > 0);
+
+        let webp_spec = build_image_args(
+            dn_png.to_str().unwrap(),
+            out_webp.to_str().unwrap(),
+            &ImageOptions {
+                enabled: true,
+                codec: ImageCodec::Webp,
+                tier: QualityTier::Medium,
+                strip_metadata: false,
+                metadata_overrides: Default::default(),
+                quality: Some(82),
+                avif_lossless: false,
+                animation: Default::default(),
+                png_color_bits: None,
+                speed: Some(4),
+                denoise: ImageDenoiseLevel::Moderate,
+                keep_optimized_formats: true,
+                scale: ScaleMode::Original,
+            },
+        );
+        let webp_run = Command::new(&cwebp).args(&webp_spec.args).output().expect("run cwebp");
+        assert!(
+            webp_run.status.success(),
+            "cwebp method 4 failed: {}",
+            String::from_utf8_lossy(&webp_run.stderr)
+        );
+        assert!(std::fs::metadata(&out_webp).unwrap().len() > 0);
     }
 }

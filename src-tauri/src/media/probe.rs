@@ -91,6 +91,8 @@ pub struct StreamInfo {
     pub bit_rate: Option<u64>,
     pub channels: Option<u32>,
     pub channel_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
     pub attached_pic: bool,
     pub nb_frames: Option<u64>,
     #[serde(default)]
@@ -269,6 +271,17 @@ fn parse_opt_u64(v: Option<&serde_json::Value>) -> Option<u64> {
     }
 }
 
+fn parse_track_duration_tag(value: &str) -> Option<f64> {
+    let mut parts = value.trim().split(':');
+    let hours: u32 = parts.next()?.parse().ok()?;
+    let minutes: u32 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || minutes >= 60 || !(0.0..60.0).contains(&seconds) {
+        return None;
+    }
+    Some(f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds)
+}
+
 fn parse_opt_f64(v: Option<&serde_json::Value>) -> Option<f64> {
     let parsed = match v? {
         serde_json::Value::Number(n) => n.as_f64(),
@@ -373,6 +386,9 @@ pub fn parse_ffprobe_json(path: &str, json: &str) -> Result<MediaInfo, MediaErro
             bit_rate: parse_opt_u64(rs.bit_rate.as_ref()),
             channels: rs.channels,
             channel_layout: rs.channel_layout,
+            duration_s: parse_opt_f64(rs.duration.as_ref()).or_else(|| {
+                parse_track_duration_tag(rs.tags.get("DURATION")?)
+            }),
             attached_pic,
             nb_frames: parse_opt_u64(rs.nb_frames.as_ref()),
             pix_fmt: rs.pix_fmt,
@@ -463,7 +479,9 @@ fn is_image_format_name(format_name: &str) -> bool {
                     | "svg_pipe"
                     | "j2k_pipe"
                     | "jpegxl_pipe"
+                    | "jpegxl_anim"
                     | "jxl_pipe"
+                    | "webp_anim"
                     | "qoi_pipe"
                     | "dds_pipe"
                     | "exr_pipe"
@@ -481,6 +499,7 @@ fn is_image_format_name(format_name: &str) -> bool {
                     | "xbm_pipe"
                     | "xpm_pipe"
             ) || token.ends_with("_pipe")
+                || token.ends_with("_anim")
         })
 }
 
@@ -504,7 +523,7 @@ pub fn classify_by_extension(path: &str) -> Category {
     }
 }
 
-fn is_known_document_or_text_extension(path: &str) -> bool {
+pub(crate) fn is_known_document_or_text_extension(path: &str) -> bool {
     let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -532,12 +551,39 @@ fn is_known_document_or_text_extension(path: &str) -> bool {
             | "cmd"
             | "ps1"
             | "sh"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "ipp"
+            | "mm"
             | "py"
             | "js"
             | "jsx"
             | "tsx"
             | "rs"
             | "toml"
+            | "cmake"
+            | "patch"
+            | "po"
+            | "qml"
+            | "qrc"
+            | "ui"
+            | "xsd"
+            | "rc"
+            | "kcfg"
+            | "knsrc"
+            | "notifyrc"
+            | "desktop"
+            | "plist"
+            | "license"
+            | "kdenlive"
+            | "kdenlivetitle"
+            | "otio"
             | "html"
             | "htm"
             | "css"
@@ -554,6 +600,8 @@ fn is_known_document_or_text_extension(path: &str) -> bool {
             | "ppt"
             | "pptx"
             | "odt"
+            | "ods"
+            | "odp"
             | "rtf"
             | "svg"
     )
@@ -798,6 +846,23 @@ fn fallback_probe_result(path: &str, size_bytes: u64, category: Category) -> Pro
 
 #[tauri::command]
 pub async fn probe_file(_app: tauri::AppHandle, path: String, request_id: Option<String>) -> Result<ProbeResult, MediaError> {
+    let Some(id) = request_id else {
+        return probe_file_inner(path).await;
+    };
+    let (cancel, receiver) = oneshot::channel();
+    active_probes().lock().map_err(|_| MediaError::Execution("Probe registry unavailable".into()))?
+        .insert(id.clone(), cancel);
+    let result = tokio::select! {
+        result = probe_file_inner(path) => result,
+        _ = receiver => Err(MediaError::Execution("File analysis cancelled".into())),
+    };
+    if let Ok(mut probes) = active_probes().lock() {
+        probes.remove(&id);
+    }
+    result
+}
+
+async fn probe_file_inner(path: String) -> Result<ProbeResult, MediaError> {
     let file_meta = tokio::fs::metadata(&path).await?;
     let ext_cat = classify_by_extension(&path);
     let extension = Path::new(&path).extension().and_then(|value| value.to_str())
@@ -805,8 +870,7 @@ pub async fn probe_file(_app: tauri::AppHandle, path: String, request_id: Option
     if cfg!(feature = "public-edition") && matches!(extension.as_str(), "heic" | "heif" | "hif" | "heics" | "heifs" | "hevc" | "h265") {
         return Ok(fallback_probe_result(&path, file_meta.len(), Category::Other));
     }
-    if matches!(extension.as_str(), "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" |
-        "odt" | "ods" | "odp" | "txt" | "csv" | "md" | "rtf" | "svg") {
+    if is_known_document_or_text_extension(&path) {
         return Ok(fallback_probe_result(&path, file_meta.len(), Category::Other));
     }
 
@@ -834,24 +898,8 @@ pub async fn probe_file(_app: tauri::AppHandle, path: String, request_id: Option
         &path,
     ]);
 
-    let probe = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output());
-    let response = if let Some(id) = request_id {
-        let (cancel, receiver) = oneshot::channel();
-        active_probes().lock().map_err(|_| MediaError::Execution("Probe registry unavailable".into()))?
-            .insert(id.clone(), cancel);
-        let response = tokio::select! {
-            result = probe => result,
-            _ = receiver => return Err(MediaError::Execution("File analysis cancelled".into())),
-        };
-        if let Ok(mut probes) = active_probes().lock() {
-            probes.remove(&id);
-        }
-        response
-    } else {
-        probe.await
-    };
-    let output = match response
-        .map_err(|_| MediaError::Execution("ffprobe timed out".into()))? {
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .await.map_err(|_| MediaError::Execution("ffprobe timed out".into()))? {
         Ok(out) => out,
         Err(err) => {
             if ext_cat != Category::Other {
@@ -863,14 +911,14 @@ pub async fn probe_file(_app: tauri::AppHandle, path: String, request_id: Option
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        crate::error_log::append_entry(
-            "WARN",
-            "media::probe",
-            Some(&path),
-            Some(&format!("ffprobe -v quiet -print_format json ... \"{path}\"")),
-            &format!("ffprobe retornou {:?}: {}", output.status.code(), stderr.trim()),
-        );
         if ext_cat != Category::Other {
+            crate::error_log::append_entry(
+                "WARN",
+                "media::probe",
+                Some(&path),
+                Some(&format!("ffprobe -v quiet -print_format json ... \"{path}\"")),
+                &format!("ffprobe retornou {:?}: {}", output.status.code(), stderr.trim()),
+            );
             return Ok(fallback_probe_result(&path, file_meta.len(), ext_cat));
         }
         return Err(MediaError::FfprobeFailed {
@@ -896,6 +944,7 @@ pub async fn probe_file(_app: tauri::AppHandle, path: String, request_id: Option
         info.path = Path::new(&path).to_string_lossy().into_owned();
     }
     enrich_webp_probe_info(&mut info);
+    enrich_gif_probe_info(&mut info);
     let category = if cfg!(feature = "public-edition")
         && info.streams.iter().any(|stream| stream.codec_name.as_deref() == Some("hevc"))
     {
@@ -1097,6 +1146,43 @@ fn enrich_webp_probe_info(info: &mut MediaInfo) {
         }
         if frames > 1 {
             vs.nb_frames = Some(frames);
+        }
+    }
+}
+
+fn enrich_gif_probe_info(info: &mut MediaInfo) {
+    let is_gif = Path::new(&info.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+        || info.format_name.split(',').any(|t| t.trim().eq_ignore_ascii_case("gif"));
+    if !is_gif {
+        return;
+    }
+    let needs_frame_check = info
+        .streams
+        .iter()
+        .find(|s| s.codec_type.eq_ignore_ascii_case("video"))
+        .is_some_and(|s| s.nb_frames.unwrap_or(0) <= 1);
+    if !needs_frame_check {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(&info.path) else {
+        return;
+    };
+    let reader = std::io::BufReader::new(file);
+    let Ok(dec) = image::codecs::gif::GifDecoder::new(reader) else {
+        return;
+    };
+    use image::AnimationDecoder;
+    let count = dec.into_frames().take(2).count() as u64;
+    if count > 0 {
+        if let Some(vs) = info
+            .streams
+            .iter_mut()
+            .find(|s| s.codec_type.eq_ignore_ascii_case("video"))
+        {
+            vs.nb_frames = Some(count);
         }
     }
 }
@@ -1546,6 +1632,10 @@ mod tests {
         assert_eq!(classify_by_extension("voice.opus"), Category::Audio);
         assert_eq!(classify_by_extension("report.pdf"), Category::Other);
         assert_eq!(classify_by_extension("noext"), Category::Other);
+        assert!(is_known_document_or_text_extension("editor.CPP"));
+        assert!(is_known_document_or_text_extension("project.kdenlive"));
+        assert!(!is_known_document_or_text_extension("image.pgm"));
+        assert!(!is_known_document_or_text_extension("footage.ts"));
 
         let fb = fallback_probe_result("video.mp4", 12345, Category::Video);
         assert_eq!(fb.category, Category::Video);
@@ -1642,5 +1732,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(classify(&svg), Category::Other);
+
+        // FFmpeg 9.1 reports animated WebP and JXL as webp_anim / jpegxl_anim
+        let webp_anim = parse_ffprobe_json(
+            "animated-webp-3.webp",
+            r#"{"format":{"format_name":"webp_anim","duration":"1.500000","size":"2058520"},"streams":[{"index":0,"codec_type":"video","codec_name":"webp_anim","width":1280,"height":531}],"chapters":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(classify(&webp_anim), Category::Image);
+
+        let jxl_anim = parse_ffprobe_json(
+            "anim-icos.jxl",
+            r#"{"format":{"format_name":"jpegxl_anim","duration":"2.000000","size":"50000"},"streams":[{"index":0,"codec_type":"video","codec_name":"jpegxl_anim","width":512,"height":512}],"chapters":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(classify(&jxl_anim), Category::Image);
     }
 }

@@ -1,5 +1,7 @@
 # Flatpak do OmegaCompress
 
+O pacote Linux da edição local agora é o RPM completo. Consulte [Builds do OmegaCompress](builds.md) para gerar o RPM local e o Flatpak público. Os passos abaixo documentam o build manual do Flatpak completo.
+
 O pacote usa o runtime GNOME 50 e mantém FFmpeg, FFprobe, avifenc, cwebp e 7-Zip ZS junto ao executável. As ferramentas são baixadas nas versões fixadas em `scripts/fetch-sidecars.sh` e o script confere o SHA-256 de cada arquivo.
 
 ## Compilar
@@ -17,13 +19,13 @@ Na raiz do projeto:
 bash scripts/build-flatpak.sh
 ```
 
-O script baixa o SDK e suas extensões pelo Flathub, compila o frontend e o backend dentro do SDK e grava `OmegaCompress_0.6.0_x86_64.flatpak` na raiz do projeto. O build precisa de acesso à internet para baixar as dependências e as ferramentas. A instalação do bundle usa o runtime GNOME do Flathub.
+O script baixa o SDK e suas extensões pelo Flathub, compila o frontend e o backend dentro do SDK e grava `OmegaCompress_0.7.0_x86_64.flatpak` na raiz do projeto. O build precisa de acesso à internet para baixar as dependências e as ferramentas. A instalação do bundle usa o runtime GNOME do Flathub.
 
 ## Instalar e abrir
 
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install --user ./OmegaCompress_0.6.0_x86_64.flatpak
+flatpak install --user ./OmegaCompress_0.7.0_x86_64.flatpak
 flatpak run com.omegacompress.desktop
 ```
 

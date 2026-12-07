@@ -2,6 +2,7 @@ import { Modal } from "./Modal";
 import { PasswordInput } from "./PasswordInput";
 import {
   ArrowLeft,
+  CheckSquare,
   ChevronRight,
   CornerLeftUp,
   Eye,
@@ -20,6 +21,7 @@ import {
   Pencil,
   RefreshCw,
   Search,
+  Square,
   Target,
   X,
 } from "lucide-react";
@@ -81,6 +83,12 @@ interface ArchiveTreeRow {
 }
 
 type SortKey = "name" | "type" | "size" | "packed" | "modified";
+
+function formatModifiedDate(raw: string | null): string {
+  if (!raw) return "—";
+  const match = raw.match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})/);
+  return match ? match[1] : raw;
+}
 type SortDir = "asc" | "desc";
 
 interface PathSegment {
@@ -279,6 +287,7 @@ export function ArchiveBrowser({
   const [currentArchiveDir, setCurrentArchiveDir] = useState("");
   const [search, setSearch] = useState("");
   const searchField = useRef<HTMLInputElement>(null);
+  const selectAllRef = useRef<HTMLInputElement>(null);
   const query = search.trim().toLocaleLowerCase();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lastClickedKey, setLastClickedKey] = useState<string | null>(null);
@@ -290,10 +299,20 @@ export function ArchiveBrowser({
   const [addressInvalid, setAddressInvalid] = useState(false);
   const [pendingExtraction, setPendingExtraction] = useState<{ paths: string[]; dir: string } | null>(null);
   const [conflictPolicy, setConflictPolicy] = useState<ExtractConflictPolicy>("keep_both");
+  const [showLoadingBar, setShowLoadingBar] = useState(false);
 
   const isArchiveMode = listing !== null;
   const isComputerRoot = !isArchiveMode && fsListing?.current_path == null;
   const effectiveSortKey: SortKey = !isArchiveMode && sortKey === "packed" ? "name" : sortKey;
+
+  useEffect(() => {
+    if (!loading || extracting) {
+      setShowLoadingBar(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowLoadingBar(true), 280);
+    return () => window.clearTimeout(timer);
+  }, [loading, extracting]);
 
   useEffect(() => {
     setCurrentArchiveDir("");
@@ -438,7 +457,20 @@ export function ArchiveBrowser({
     }
   }
 
-  function toggleRow(path: string) {
+  function toggleRow(path: string, shiftKey = false) {
+    if (shiftKey && lastClickedKey !== null) {
+      const idx1 = allSelectableKeys.indexOf(lastClickedKey);
+      const idx2 = allSelectableKeys.indexOf(path);
+      if (idx1 >= 0 && idx2 >= 0) {
+        const [start, end] = idx1 <= idx2 ? [idx1, idx2] : [idx2, idx1];
+        const range = allSelectableKeys.slice(start, end + 1);
+        const next = new Set(selected);
+        for (const k of range) next.add(k);
+        setSelected(next);
+        setLastClickedKey(path);
+        return;
+      }
+    }
     const next = new Set(selected);
     if (next.has(path)) next.delete(path);
     else next.add(path);
@@ -477,6 +509,21 @@ export function ArchiveBrowser({
     return sortedPcEntries.map((e) => e.path);
   }, [isArchiveMode, isComputerRoot, sortedArchiveRows, sortedPcEntries]);
 
+  const allSelected = allSelectableKeys.length > 0 && selected.size === allSelectableKeys.length;
+  const someSelected = selected.size > 0 && selected.size < allSelectableKeys.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someSelected;
+    }
+  }, [someSelected]);
+
+  function toggleSelectAll() {
+    if (allSelectableKeys.length === 0) return;
+    setSelected(allSelected ? new Set() : new Set(allSelectableKeys));
+    setLastClickedKey(null);
+  }
+
   function openArchiveRow(row: ArchiveTreeRow) {
     if (loading) return;
     if (row.isDir) {
@@ -512,7 +559,14 @@ export function ArchiveBrowser({
         handleGoBack();
       } else if (modifier && e.key.toLowerCase() === "a") {
         e.preventDefault();
-        setSelected(new Set(allSelectableKeys));
+        if (allSelectableKeys.length > 0) {
+          setSelected(new Set(allSelectableKeys));
+          setLastClickedKey(null);
+        }
+      } else if (e.key === "Escape" && !editingAddress && selected.size > 0) {
+        e.preventDefault();
+        setSelected(new Set());
+        setLastClickedKey(null);
       } else if (e.key === "Enter" && selected.size === 1 && !target?.closest("button, a")) {
         const [key] = selected;
         const archiveRow = sortedArchiveRows.find((row) => row.fullPath === key);
@@ -593,7 +647,7 @@ export function ArchiveBrowser({
     : (fsListing?.current_path ?? "");
 
   return (
-    <div className="w-full max-w-6xl mx-auto rounded-2xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 shadow-sm overflow-hidden flex flex-col">
+    <div className="w-full max-w-6xl mx-auto flex-1 min-h-0 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 shadow-sm overflow-hidden flex flex-col">
       {/* Header */}
       <div className="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -932,7 +986,7 @@ export function ArchiveBrowser({
       </div>
 
       {pendingExtraction && (
-        <form className="space-y-2 border-b border-slate-200 dark:border-zinc-800 px-5 py-3 text-sm"
+        <form className="panel-reveal space-y-2 border-b border-slate-200 dark:border-zinc-800 px-5 py-3 text-sm"
           onSubmit={(event) => {
             event.preventDefault();
             if (loading) return;
@@ -947,18 +1001,18 @@ export function ArchiveBrowser({
               ["skip", tr("Pular", "Skip")],
               ["replace", tr("Substituir", "Replace")],
             ] as const).map(([value, label]) => (
-              <label className="inline-flex items-center gap-1.5" key={value}>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer" key={value}>
                 <input type="radio" name="extract-conflict" checked={conflictPolicy === value}
-                  onChange={() => setConflictPolicy(value)} />
+                  onChange={() => setConflictPolicy(value)} className="accent-emerald-600 cursor-pointer" />
                 {label}
               </label>
             ))}
           </fieldset>
           <div className="flex gap-3">
-            <button type="submit" disabled={loading} className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50">
+            <button type="submit" disabled={loading} className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 font-semibold text-white cursor-pointer disabled:opacity-50 transition-colors">
               {tr("Extrair", "Extract")}
             </button>
-            <button type="button" onClick={() => setPendingExtraction(null)} className="rounded-lg border border-slate-300 dark:border-zinc-700 px-3 py-1.5">
+            <button type="button" onClick={() => setPendingExtraction(null)} className="rounded-lg border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 px-3 py-1.5 cursor-pointer transition-colors">
               {tr("Cancelar", "Cancel")}
             </button>
           </div>
@@ -966,7 +1020,7 @@ export function ArchiveBrowser({
       )}
 
       {statusMessage && (
-        <div className="px-5 py-2 bg-emerald-500/10 border-b border-emerald-500/20 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-3">
+        <div className="panel-reveal px-5 py-2 bg-emerald-500/10 border-b border-emerald-500/20 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-3">
           <span role="status" className="truncate">{statusMessage}</span>
           <div className="flex items-center gap-2 shrink-0">
             {lastExtractedDir && (
@@ -994,7 +1048,7 @@ export function ArchiveBrowser({
       )}
 
       {error && (
-        <div id="archive-browser-error" role="alert" className="break-all px-5 py-2 bg-red-500/10 border-b border-red-500/20 text-xs text-red-700 dark:text-red-300">
+        <div id="archive-browser-error" role="alert" className="panel-reveal break-all px-5 py-2 bg-red-500/10 border-b border-red-500/20 text-xs text-red-700 dark:text-red-300">
           {error}
         </div>
       )}
@@ -1009,7 +1063,7 @@ export function ArchiveBrowser({
               {extractPercent != null && <span className="ml-2 tabular-nums">{extractPercent}%</span>}
             </span>
             <button type="button" onClick={onCancelExtraction} disabled={cancellingExtraction || (extractPercent ?? 0) >= 99}
-              className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold disabled:opacity-50 dark:border-zinc-700">
+              className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed dark:border-zinc-700 transition-colors">
               {tr("Cancelar extração", "Cancel extraction")}
             </button>
           </div>
@@ -1018,48 +1072,107 @@ export function ArchiveBrowser({
         </div>
       )}
 
-      {loading && !extracting && (
-        <div role="progressbar" aria-label={tr("Progresso da operação", "Operation progress")}
-          className="h-1 w-full animate-pulse bg-emerald-500/80" />
-      )}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        {showLoadingBar && (
+          <div role="progressbar" aria-label={tr("Progresso da operação", "Operation progress")}
+            className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 animate-pulse bg-emerald-500/80" />
+        )}
 
-      <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-2 dark:border-zinc-800">
-        <label className="flex max-w-sm flex-1 items-center gap-2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-zinc-700">
-          <Search className="h-4 w-4 shrink-0 text-slate-500" />
-          <input ref={searchField} type="search" value={search} placeholder={tr("Buscar nesta pasta", "Search in this folder")}
-            aria-label={tr("Buscar nesta pasta", "Search in this folder")}
-            onChange={(event) => {
-              setSearch(event.target.value);
-              setSelected(new Set());
-              setLastClickedKey(null);
-            }} className="min-w-0 flex-1" />
-        </label>
-        <button type="button" onClick={onRefresh} disabled={loading} title={tr("Atualizar (F5)", "Refresh (F5)")}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 dark:border-zinc-700">
-          <RefreshCw className="h-4 w-4" /> {tr("Atualizar", "Refresh")}
-        </button>
-      </div>
-
-      {/* Table */}
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs border-collapse">
-          <thead className="sticky top-0 bg-slate-100 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400 border-b border-slate-200 dark:border-zinc-800">
-            <tr>
-              <th className="w-9 px-3 py-2.5">
-                {!isComputerRoot && (
-                  <input
-                    type="checkbox"
-                    checked={
-                      allSelectableKeys.length > 0 && selected.size === allSelectableKeys.length
-                    }
-                    onChange={(e) => {
-                      if (e.target.checked) setSelected(new Set(allSelectableKeys));
-                      else setSelected(new Set());
-                      setLastClickedKey(null);
-                    }}
-                  />
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-2 dark:border-zinc-800">
+          <label className="flex max-w-sm flex-1 items-center gap-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-950/60 px-2.5 py-1.5 text-xs focus-within:border-emerald-500 focus-within:ring-1 focus-within:ring-emerald-500/40 transition-colors">
+            <Search className="h-4 w-4 shrink-0 text-slate-500" />
+            <input ref={searchField} type="search" value={search} placeholder={tr("Buscar nesta pasta", "Search in this folder")}
+              aria-label={tr("Buscar nesta pasta", "Search in this folder")}
+              onChange={(event) => {
+                setSearch(event.target.value);
+                setSelected(new Set());
+                setLastClickedKey(null);
+              }} className="min-w-0 flex-1 bg-transparent outline-none focus-visible:outline-none" />
+            {search.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch("");
+                  setSelected(new Set());
+                  setLastClickedKey(null);
+                }}
+                aria-label={tr("Limpar busca", "Clear search")}
+                className="p-0.5 rounded hover:bg-slate-200 dark:hover:bg-zinc-800 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer transition-colors"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </label>
+          <div className="flex items-center gap-2 shrink-0">
+            {!isComputerRoot && (
+              <button
+                type="button"
+                data-select-all-btn
+                onClick={toggleSelectAll}
+                disabled={loading || allSelectableKeys.length === 0}
+                title={tr("Selecionar todos os itens (Ctrl+A)", "Select all items (Ctrl+A)")}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors ${
+                  allSelected
+                    ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15"
+                    : "border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800"
+                }`}
+              >
+                {allSelected ? (
+                  <CheckSquare className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Square className="h-4 w-4 text-slate-500 dark:text-zinc-400" />
                 )}
-              </th>
+                <span>{allSelected ? tr("Desmarcar tudo", "Deselect all") : tr("Selecionar tudo", "Select all")}</span>
+              </button>
+            )}
+            {selected.size > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelected(new Set());
+                  setLastClickedKey(null);
+                }}
+                title={tr("Limpar seleção (Esc)", "Clear selection (Esc)")}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-zinc-700 px-2.5 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer transition-colors"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>{tr("Limpar", "Clear")}</span>
+              </button>
+            )}
+            <button type="button" onClick={onRefresh} disabled={loading} title={tr("Atualizar (F5)", "Refresh (F5)")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors">
+              <RefreshCw className="h-4 w-4" /> {tr("Atualizar", "Refresh")}
+            </button>
+          </div>
+        </div>
+
+        {/* Table */}
+        <div className="flex-1 min-h-0 overflow-auto">
+          <table className="w-full text-left text-xs border-collapse">
+            <thead className="sticky top-0 z-10 bg-slate-100 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400 border-b border-slate-200 dark:border-zinc-800">
+              <tr>
+                <th className="w-10 p-0">
+                  {!isComputerRoot && (
+                    <label
+                      className="flex h-9 w-10 items-center justify-center rounded-lg hover:bg-emerald-500/12 cursor-pointer transition-colors"
+                      title={
+                        allSelected
+                          ? tr("Desmarcar tudo (Ctrl+A)", "Deselect all (Ctrl+A)")
+                          : tr("Selecionar tudo (Ctrl+A)", "Select all (Ctrl+A)")
+                      }
+                    >
+                      <input
+                        ref={selectAllRef}
+                        type="checkbox"
+                        aria-label={tr("Selecionar todos os itens", "Select all items")}
+                        checked={allSelected}
+                        disabled={loading || allSelectableKeys.length === 0}
+                        onChange={toggleSelectAll}
+                        className="h-4 w-4 accent-emerald-600 checkbox-pop cursor-pointer"
+                      />
+                    </label>
+                  )}
+                </th>
               {renderSortHeader(tr("Nome", "Name"), "name")}
               {renderSortHeader(tr("Tipo", "Type"), "type")}
               {renderSortHeader(
@@ -1126,12 +1239,28 @@ export function ArchiveBrowser({
                           : "hover:bg-slate-50 dark:hover:bg-zinc-800/50"
                       }`}
                     >
-                      <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => toggleRow(row.fullPath)}
-                        />
+                      <td
+                        className="w-10 p-0"
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
+                        <label
+                          className="flex h-9 w-10 items-center justify-center rounded-lg hover:bg-emerald-500/12 cursor-pointer transition-colors"
+                          title={tr("Selecionar", "Select")}
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={row.name}
+                            checked={isSelected}
+                            onChange={(e) =>
+                              toggleRow(
+                                row.fullPath,
+                                e.nativeEvent instanceof MouseEvent && e.nativeEvent.shiftKey,
+                              )
+                            }
+                            className="h-4 w-4 accent-emerald-600 checkbox-pop cursor-pointer"
+                          />
+                        </label>
                       </td>
                       <td className="px-3 py-2 font-medium text-slate-800 dark:text-zinc-200">
                         <div className="flex items-center gap-2 min-w-0">
@@ -1158,12 +1287,26 @@ export function ArchiveBrowser({
                         {formatBytes(row.size)}
                       </td>
                       <td className="px-3 py-2 text-right tabular-nums text-slate-700 dark:text-zinc-300">
-                        {isSolidUnknown
-                          ? "—"
-                          : `${formatBytes(row.packedSize!)} (${formatPercentSaved(row.size, row.packedSize!)})`}
+                        {isSolidUnknown ? (
+                          listing?.is_solid && nonDirCount > 1 && !row.isDir ? (
+                            <span
+                              className="text-slate-400 dark:text-zinc-500 text-[11px]"
+                              title={tr(
+                                "Em pacotes sólidos (.7z), os arquivos são comprimidos juntos em um único bloco contínuo.",
+                                "In solid archives (.7z), files are compressed together in a single continuous block.",
+                              )}
+                            >
+                              {tr("Sólido", "Solid")}
+                            </span>
+                          ) : (
+                            "—"
+                          )
+                        ) : (
+                          `${formatBytes(row.packedSize!)} (${formatPercentSaved(row.size, row.packedSize!)})`
+                        )}
                       </td>
                       <td className="px-3 py-2 text-right tabular-nums text-slate-500 dark:text-zinc-400">
-                        {row.modified ?? "—"}
+                        {formatModifiedDate(row.modified)}
                       </td>
                     </tr>
                   );
@@ -1181,13 +1324,29 @@ export function ArchiveBrowser({
                           : "hover:bg-slate-50 dark:hover:bg-zinc-800/50"
                       }`}
                     >
-                      <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
+                      <td
+                        className="w-10 p-0"
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
                         {!isComputerRoot && (
-                          <input
-                            type="checkbox"
-                            checked={isSelected}
-                            onChange={() => toggleRow(entry.path)}
-                          />
+                          <label
+                            className="flex h-9 w-10 items-center justify-center rounded-lg hover:bg-emerald-500/12 cursor-pointer transition-colors"
+                            title={tr("Selecionar", "Select")}
+                          >
+                            <input
+                              type="checkbox"
+                              aria-label={entry.name}
+                              checked={isSelected}
+                              onChange={(e) =>
+                                toggleRow(
+                                  entry.path,
+                                  e.nativeEvent instanceof MouseEvent && e.nativeEvent.shiftKey,
+                                )
+                              }
+                              className="h-4 w-4 accent-emerald-600 checkbox-pop cursor-pointer"
+                            />
+                          </label>
                         )}
                       </td>
                       <td className="px-3 py-2 font-medium text-slate-800 dark:text-zinc-200">
@@ -1208,7 +1367,7 @@ export function ArchiveBrowser({
                         {entry.is_dir ? "—" : formatBytes(entry.size)}
                       </td>
                       <td className="px-3 py-2 text-right tabular-nums text-slate-500 dark:text-zinc-400">
-                        {entry.modified ?? "—"}
+                        {formatModifiedDate(entry.modified)}
                       </td>
                     </tr>
                   );
@@ -1216,6 +1375,7 @@ export function ArchiveBrowser({
 
             {((isArchiveMode && sortedArchiveRows.length === 0) ||
               (!isArchiveMode && sortedPcEntries.length === 0)) &&
+              !query &&
               !loading && (
                 <tr>
                   <td
@@ -1233,6 +1393,7 @@ export function ArchiveBrowser({
               )}
           </tbody>
         </table>
+        </div>
       </div>
 
       {/* Password Modal for -mhe=on encrypted headers */}

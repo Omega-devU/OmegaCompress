@@ -46,6 +46,8 @@ pub struct PackOptions {
     /// Optional CPU thread count for compression (`1..=(total_cpus - 1).max(1)`). Defaults to the PC's balanced preset.
     #[serde(default)]
     pub threads: Option<u32>,
+    #[serde(default)]
+    pub volume_size_bytes: Option<u64>,
 }
 
 pub fn system_thread_count() -> u32 {
@@ -138,6 +140,13 @@ pub fn build_pack_args(
     args.push("-y".to_string());
     args.push("-sccUTF-8".to_string());
     args.push("-bsp1".to_string());
+
+    if let Some(size) = opts.volume_size_bytes {
+        if !(1_048_576..=(1_u64 << 40)).contains(&size) {
+            return Err(ArchiveError::InvalidInput("Invalid archive volume size".into()));
+        }
+        args.push(format!("-v{size}b"));
+    }
 
     if has_password {
         match opts.format {
@@ -509,26 +518,6 @@ where
     )
 }
 
-/// Async wrapper around `execute_7z_pack` that emits `"archive-progress"` events to the Tauri frontend.
-#[allow(dead_code)]
-pub async fn pack_files_async(
-    app: &tauri::AppHandle,
-    input_paths: Vec<PathBuf>,
-    output_archive: PathBuf,
-    opts: PackOptions,
-) -> Result<(), ArchiveError> {
-    let _taskbar_guard = crate::TaskbarProgressGuard::new(app, "main");
-    let app_handle = app.clone();
-    tokio::task::spawn_blocking(move || {
-        execute_7z_pack(&input_paths, &output_archive, &opts, |percent| {
-            let _ = app_handle.emit_to("main", "archive-progress", ArchiveProgress { percent });
-            crate::update_taskbar_progress(&app_handle, "main", Some(f64::from(percent)));
-        })
-    })
-    .await
-    .map_err(|e| ArchiveError::Execution(format!("pack task panicked: {e}")))?
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveSampleRequestItem {
     pub path: String,
@@ -612,6 +601,7 @@ pub fn sample_archive_item_blocking(item: &ArchiveSampleRequestItem) -> Option<A
         password: None,
         archive_name: None,
         threads: None,
+        volume_size_bytes: None,
     };
     execute_7z_pack(&[sample_input], &archive_path, &opts, |_| {}).ok()?;
     let packed_bytes = std::fs::metadata(&archive_path).ok()?.len();
@@ -705,6 +695,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         );
         assert!(matches!(err, Err(ArchiveError::InvalidInput(_))));
@@ -719,6 +710,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         );
         assert!(matches!(err_low, Err(ArchiveError::InvalidInput(_))));
@@ -733,6 +725,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         )
         .unwrap();
@@ -748,6 +741,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         )
         .unwrap();
@@ -764,6 +758,7 @@ mod tests {
                 password: Some("Secret".into()),
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         );
         assert!(matches!(err_zst_pw, Err(ArchiveError::InvalidInput(_))));
@@ -778,6 +773,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         )
         .unwrap();
@@ -795,6 +791,7 @@ mod tests {
                 password: Some("Pw123".into()),
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         )
         .unwrap();
@@ -815,6 +812,7 @@ mod tests {
                 password: Some("Secret123".into()),
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         )
         .unwrap();
@@ -835,6 +833,7 @@ mod tests {
                 password: Some("Secret123".into()),
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
         )
         .unwrap();
@@ -878,6 +877,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
             |_| {},
         )
@@ -906,6 +906,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
             |_| {},
         )
@@ -938,6 +939,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
             |_| {},
         )
@@ -960,6 +962,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
             |p| seen_pcts.push(p),
         )
@@ -986,6 +989,7 @@ mod tests {
                 password: Some("OmegaPw#2026".into()),
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
             |_| {},
         )
@@ -1013,6 +1017,7 @@ mod tests {
                 password: Some("ZipSecret99".into()),
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             },
             |_| {},
         )
@@ -1051,6 +1056,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: Some(2),
+                volume_size_bytes: None,
             },
         )
         .unwrap();

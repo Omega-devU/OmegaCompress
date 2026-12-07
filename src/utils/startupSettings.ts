@@ -1,4 +1,5 @@
 import type { ArchivePackConfig, ConfigMode, DestinationKind, MediaConfig, OutputAdvancedConfig } from "../types";
+import { validArchiveVolumeSize } from "../api";
 
 type StartupSettings = {
   mode: ConfigMode;
@@ -26,8 +27,19 @@ export function readStartupSettings(): StartupSettings | null {
         typeof data.directory !== "string") return null;
     return {
       ...data,
-      pack: { ...data.pack, password: "", passwordConfirm: "" },
-      output: { ...data.output, fileOverrides: {}, detachedPaths: [] },
+      media: {
+        ...data.media,
+        image: {
+          ...data.media.image,
+          speed: data.media.image.speed ?? 6,
+          denoise: data.media.image.denoise ?? "off",
+        },
+      },
+      pack: {
+        ...data.pack, password: "", passwordConfirm: "",
+        volumeSizeMiB: validArchiveVolumeSize(data.pack.volumeSizeMiB) ? data.pack.volumeSizeMiB : null,
+      },
+      output: { ...data.output, fileOverrides: {}, detachedPaths: [], customBlocks: {} },
     };
   } catch {
     return null;
@@ -44,7 +56,7 @@ export function writeStartupSettings(settings: StartupSettings | null) {
   const snapshot = {
     ...settings,
     media: { ...settings.media, fileOverrides: undefined },
-    output: { ...settings.output, fileOverrides: undefined, detachedPaths: undefined },
+    output: { ...settings.output, fileOverrides: undefined, detachedPaths: undefined, customBlocks: undefined },
   };
   localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot, (key, value) =>
     key === "password" || key === "passwordConfirm" ? undefined : value));

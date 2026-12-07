@@ -670,6 +670,7 @@ fn finish_job(marker: &Path, state: &Path, mut job: Job) -> Result<FinalizeResul
             size_bytes: length,
             format: job.format,
             item_count,
+            volume_count: None,
         }],
         items,
         replacement_error: None,
@@ -714,10 +715,10 @@ pub async fn begin_progressive_zip(
 ) -> Result<PendingZip, ArchiveError> {
     with_marker(app, move |marker| {
         if !matches!(options.format, ArchiveFormat::Zip | ArchiveFormat::Zstd)
-            || options.password.is_some() || paths.is_empty()
+            || options.password.is_some() || options.volume_size_bytes.is_some() || paths.is_empty()
         {
             return Err(invalid(
-                "O modo de baixo espaço exige um ZIP ou TAR.ZST único sem senha e arquivos de entrada",
+                "O modo de baixo espaço exige um ZIP ou TAR.ZST único sem senha, sem volumes e com arquivos de entrada",
             ));
         }
         if load_job(marker)?.is_some() {

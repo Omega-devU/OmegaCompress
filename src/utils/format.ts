@@ -55,6 +55,7 @@ export function joinPath(dir: string, child: string): string {
 }
 
 export const ARCHIVE_DIALOG_EXTENSIONS: string[] = [
+  "001",
   "7z",
   "zip",
   "zst",
@@ -72,7 +73,7 @@ export const ARCHIVE_DIALOG_EXTENSIONS: string[] = [
 ];
 
 export function isArchivePath(path: string): boolean {
-  const lower = path.toLowerCase();
+  const lower = path.toLowerCase().replace(/\.001$/, "");
   return (
     lower.endsWith(".7z") ||
     lower.endsWith(".zip") ||
@@ -91,15 +92,6 @@ export function isArchivePath(path: string): boolean {
     lower.endsWith(".xz") ||
     lower.endsWith(".txz")
   );
-}
-
-export function isPreviewableMedia(path: string): boolean {
-  const ext = getExtension(path);
-  return [
-    "png", "jpg", "jpeg", "webp", "avif", "gif", "bmp", "svg",
-    "mp4", "mkv", "webm", "mov", "avi", "m4v",
-    "mp3", "opus", "ogg", "flac", "wav", "m4a", "aac",
-  ].includes(ext);
 }
 
 const IMAGE_EXTENSIONS = new Set([

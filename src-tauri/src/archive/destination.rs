@@ -1,10 +1,10 @@
 use std::ffi::OsStr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 use crate::archive::pack::{
     common_ancestor_dir, execute_7z_pack, verify_archive, ArchiveFormat, ArchiveProgress,
@@ -118,6 +118,8 @@ pub struct ArchiveOutputInfo {
     pub size_bytes: u64,
     pub format: ArchiveFormat,
     pub item_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,7 +204,7 @@ pub fn unique_extract_dir(archive_path: &Path) -> PathBuf {
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or("extracted");
-    let stem = strip_archive_ext(file_name);
+    let stem = strip_archive_ext(file_name.strip_suffix(".001").unwrap_or(file_name));
     unique_suffixed_path(parent, stem, None)
 }
 
@@ -228,6 +230,45 @@ fn move_file_atomic_or_copy(src: &Path, dst: &Path) -> Result<(), ArchiveError> 
     }
     let _ = std::fs::remove_file(src);
     Ok(())
+}
+
+fn split_volume_name(archive: &Path, number: usize) -> PathBuf {
+    let mut name = archive.as_os_str().to_os_string();
+    name.push(format!(".{number:03}"));
+    PathBuf::from(name)
+}
+
+fn volume_number(name: &str) -> Option<(&str, usize)> {
+    let (base, suffix) = name.rsplit_once('.')?;
+    if suffix.len() < 3 || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok().map(|number| (base, number))
+}
+
+fn unique_volume_base(dir: &Path, stem: &str, ext: &str, rename: bool) -> Result<PathBuf, ArchiveError> {
+    let mut reserved = HashSet::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry?.file_name().to_string_lossy().to_lowercase();
+                if let Some((base, _)) = volume_number(&name) {
+                    reserved.insert(base.to_owned());
+                }
+                reserved.insert(name);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let stem = if rename { format!("{stem}_omega") } else { stem.to_owned() };
+    for index in 1.. {
+        let name = if index == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({index}).{ext}") };
+        if !reserved.contains(&name.to_lowercase()) {
+            return Ok(dir.join(name));
+        }
+    }
+    unreachable!()
 }
 
 fn move_to_trash(path: &Path) -> Result<(), String> {
@@ -347,15 +388,18 @@ pub fn preview_archive_name(
     single: bool,
     inner_extension: Option<String>,
     target_directory: Option<String>,
+    volumes: Option<bool>,
 ) -> Result<String, ArchiveError> {
     let (stem, extension) = archive_output_name(
         Some(&name), "OmegaPack", format, single, inner_extension.as_deref(),
     )?;
-    let Some(dir) = target_directory else {
-        return Ok(format!("{stem}.{extension}"));
+    let target = match (target_directory, volumes.unwrap_or(false)) {
+        (Some(dir), true) => split_volume_name(&unique_volume_base(Path::new(&dir), &stem, extension, false)?, 1),
+        (Some(dir), false) => unique_suffixed_path(Path::new(&dir), &stem, Some(extension)),
+        (None, true) => split_volume_name(Path::new(&format!("{stem}.{extension}")), 1),
+        (None, false) => PathBuf::from(format!("{stem}.{extension}")),
     };
-    Ok(unique_suffixed_path(Path::new(&dir), &stem, Some(extension))
-        .file_name().unwrap_or_default().to_string_lossy().into_owned())
+    Ok(target.file_name().unwrap_or_default().to_string_lossy().into_owned())
 }
 
 fn item_transfer_weight(item: &BatchItemInput) -> u64 {
@@ -654,6 +698,73 @@ where
     })
 }
 
+fn write_split_archive(
+    inputs: &[PathBuf],
+    base: &Path,
+    extension: &str,
+    opts: &PackOptions,
+    max_size: u64,
+    mut on_progress: impl FnMut(u8) + Send,
+) -> Result<(u64, usize), ArchiveError> {
+    let target = base.parent().unwrap_or_else(|| Path::new("."));
+    let staging = tempfile::Builder::new().prefix(".omega-vol-").tempdir_in(target)?;
+    let file_name = format!("archive.{extension}");
+    let archive = staging.path().join(&file_name);
+    execute_7z_pack(inputs, &archive, opts, |pct| {
+        on_progress((u16::from(pct.min(100)) * 8 / 10) as u8);
+    })?;
+
+    let mut volumes = Vec::new();
+    for entry in std::fs::read_dir(staging.path())? {
+        let entry = entry?;
+        if let Some((name, number)) = volume_number(&entry.file_name().to_string_lossy()) {
+            if name == file_name {
+                volumes.push((number, entry.path()));
+            }
+        }
+    }
+    volumes.sort_unstable_by_key(|(number, _)| *number);
+    let mut size = 0;
+    if volumes.is_empty() {
+        return Err(ArchiveError::Execution("7-Zip produced no volumes".into()));
+    }
+    for (index, (number, path)) in volumes.iter().enumerate() {
+        let file = std::fs::File::options().write(true).open(path)?;
+        let len = file.metadata()?.len();
+        if *number != index + 1 || len == 0 || len > max_size {
+            return Err(ArchiveError::Execution("7-Zip produced an invalid volume set".into()));
+        }
+        file.sync_all()?;
+        size += len;
+    }
+    verify_archive(&volumes[0].1, opts.password.as_deref().filter(|pw| !pw.is_empty()), |pct| {
+        on_progress(80 + pct.min(100) / 6);
+    })?;
+
+    // Publish .001 last so the archive appears only once every other volume is ready.
+    let mut published = Vec::with_capacity(volumes.len());
+    let result = (|| -> Result<(), ArchiveError> {
+        for (number, path) in volumes.iter().rev() {
+            if crate::media::anti_inflation::is_processing_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+            let dst = split_volume_name(base, *number);
+            TempPath::try_from_path(path.clone())?
+                .persist_noclobber(&dst)
+                .map_err(|error| ArchiveError::Io(error.error))?;
+            published.push(dst);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in published {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    Ok((size, volumes.len()))
+}
+
 fn finalize_packed_archive<F>(
     items: &[BatchItemInput],
     pack_opts: &PackOptions,
@@ -771,65 +882,22 @@ where
 
     std::fs::create_dir_all(&target_dir)?;
 
-    // Build archive at a temporary filename in the SAME directory, then rename atomically.
-    let tmp_archive = target_dir.join(format!(
-        ".omegacom_tmp_{}_{}.{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-        ext
-    ));
-
     if crate::media::anti_inflation::is_processing_cancelled() {
         return Err(ArchiveError::Cancelled);
     }
 
     let replacing = matches!(mode, DestinationMode::ReplaceOriginals { .. });
-    execute_7z_pack(&pack_inputs, &tmp_archive, pack_opts, |percent| {
-        on_progress(if replacing {
-            (u16::from(percent.min(100)) * 9 / 10) as u8
-        } else {
-            percent
-        });
-    })?;
-
-    if crate::media::anti_inflation::is_processing_cancelled() {
-        let _ = std::fs::remove_file(&tmp_archive);
-        return Err(ArchiveError::Cancelled);
-    }
-
-    let archive_len = std::fs::metadata(&tmp_archive)?.len();
-    if archive_len == 0 {
-        let _ = std::fs::remove_file(&tmp_archive);
-        return Err(ArchiveError::SevenZipFailed {
-            code: None,
-            message: "Created archive is empty".to_string(),
-        });
-    }
-
-    if replacing {
-        let password = pack_opts.password.as_deref().filter(|password| {
-            pack_opts.format.supports_password() && !password.is_empty()
-        });
-        if let Err(err) = verify_archive(&tmp_archive, password, |percent| {
-            on_progress(90 + percent.min(100) / 11);
-        }) {
-            let _ = std::fs::remove_file(&tmp_archive);
-            return Err(err);
+    let (final_archive_path, archive_len, volume_count) = if let Some(max_size) = pack_opts.volume_size_bytes {
+        let base = unique_volume_base(&target_dir, &base_stem, ext, matches!(mode, DestinationMode::RenameOmega))?;
+        let (length, count) = write_split_archive(&pack_inputs, &base, ext, pack_opts, max_size, &mut on_progress)?;
+        if !replacing {
+            on_progress(100);
         }
-    }
-
-    if crate::media::anti_inflation::is_processing_cancelled() {
-        let _ = std::fs::remove_file(&tmp_archive);
-        return Err(ArchiveError::Cancelled);
-    }
-
-    if let Err(err) = move_file_atomic_or_copy(&tmp_archive, &final_archive_path) {
-        let _ = std::fs::remove_file(&tmp_archive);
-        return Err(err);
-    }
+        (split_volume_name(&base, 1), length, Some(count))
+    } else {
+        let length = write_single_archive(&pack_inputs, &final_archive_path, ext, pack_opts, replacing, &mut on_progress)?;
+        (final_archive_path, length, None)
+    };
 
     for tmp in temp_to_cleanup {
         let _ = std::fs::remove_file(tmp);
@@ -888,6 +956,7 @@ where
         size_bytes: archive_len,
         format: pack_opts.format,
         item_count: items.len(),
+        volume_count,
     }];
 
     Ok(FinalizeResult {
@@ -897,6 +966,73 @@ where
         items: item_results,
         replacement_error,
     })
+}
+
+fn write_single_archive(
+    pack_inputs: &[PathBuf],
+    final_archive_path: &Path,
+    ext: &str,
+    pack_opts: &PackOptions,
+    replacing: bool,
+    mut on_progress: impl FnMut(u8) + Send,
+) -> Result<u64, ArchiveError> {
+    let target_dir = final_archive_path.parent().unwrap_or_else(|| Path::new("."));
+    // Build archive at a temporary filename in the SAME directory, then rename atomically.
+    let tmp_archive = target_dir.join(format!(
+        ".omegacom_tmp_{}_{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        ext
+    ));
+
+    execute_7z_pack(pack_inputs, &tmp_archive, pack_opts, |percent| {
+        on_progress(if replacing {
+            (u16::from(percent.min(100)) * 9 / 10) as u8
+        } else {
+            percent
+        });
+    })?;
+
+    if crate::media::anti_inflation::is_processing_cancelled() {
+        let _ = std::fs::remove_file(&tmp_archive);
+        return Err(ArchiveError::Cancelled);
+    }
+
+    let archive_len = std::fs::metadata(&tmp_archive)?.len();
+    if archive_len == 0 {
+        let _ = std::fs::remove_file(&tmp_archive);
+        return Err(ArchiveError::SevenZipFailed {
+            code: None,
+            message: "Created archive is empty".to_string(),
+        });
+    }
+
+    if replacing {
+        let password = pack_opts.password.as_deref().filter(|password| {
+            pack_opts.format.supports_password() && !password.is_empty()
+        });
+        if let Err(err) = verify_archive(&tmp_archive, password, |percent| {
+            on_progress(90 + percent.min(100) / 11);
+        }) {
+            let _ = std::fs::remove_file(&tmp_archive);
+            return Err(err);
+        }
+    }
+
+    if crate::media::anti_inflation::is_processing_cancelled() {
+        let _ = std::fs::remove_file(&tmp_archive);
+        return Err(ArchiveError::Cancelled);
+    }
+
+    if let Err(err) = move_file_atomic_or_copy(&tmp_archive, final_archive_path) {
+        let _ = std::fs::remove_file(&tmp_archive);
+        return Err(err);
+    }
+
+    Ok(archive_len)
 }
 
 /// Finalizes a mixed batch containing optional loose items plus one or more archive groups.
@@ -1233,14 +1369,30 @@ mod tests {
     #[test]
     fn archive_preview_uses_final_name_rules() {
         assert_eq!(
-            preview_archive_name("Fotos.zip".into(), ArchiveFormat::Zip, false, None, None).unwrap(),
+            preview_archive_name("Fotos.zip".into(), ArchiveFormat::Zip, false, None, None, None).unwrap(),
             "Fotos.zip"
         );
         assert_eq!(
-            preview_archive_name("Foto".into(), ArchiveFormat::Zstd, true, Some("jpg".into()), None).unwrap(),
+            preview_archive_name("Foto".into(), ArchiveFormat::Zstd, true, Some("jpg".into()), None, None).unwrap(),
             "Foto.jpg.zst"
         );
-        assert!(preview_archive_name("NUL".into(), ArchiveFormat::Zip, false, None, None).is_err());
+        assert!(preview_archive_name("NUL".into(), ArchiveFormat::Zip, false, None, None, None).is_err());
+    }
+
+    #[test]
+    fn split_archive_preview_reserves_names_with_orphaned_volumes() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Fotos.zip.002"), b"old volume").unwrap();
+        std::fs::write(dir.path().join("Fotos (2).zip"), b"old unsplit archive").unwrap();
+        let preview = preview_archive_name(
+            "Fotos".into(),
+            ArchiveFormat::Zip,
+            false,
+            None,
+            Some(dir.path().to_string_lossy().into_owned()),
+            Some(true),
+        ).unwrap();
+        assert_eq!(preview, "Fotos (3).zip.001");
     }
 
     #[test]
@@ -1265,6 +1417,7 @@ mod tests {
                 password: None,
                 archive_name: Some("backup".into()),
                 threads: None,
+                volume_size_bytes: None,
             },
             &DestinationMode::ReplaceOriginals { allow_permanent_delete: false },
             |_| {},
@@ -1423,6 +1576,7 @@ mod tests {
                 password: None,
                 archive_name: Some("meu_pacote".into()),
                 threads: None,
+                volume_size_bytes: None,
             }),
             &DestinationMode::AnotherFolder {
                 target_dir: out.to_string_lossy().into_owned(),
@@ -1464,6 +1618,7 @@ mod tests {
                 password: None,
                 archive_name: None,
                 threads: None,
+                volume_size_bytes: None,
             }),
             &DestinationMode::AnotherFolder {
                 target_dir: out.to_string_lossy().into_owned(),
@@ -1495,6 +1650,7 @@ mod tests {
                 password: None,
                 archive_name: Some("docs_lote".into()),
                 threads: None,
+                volume_size_bytes: None,
             }),
             &DestinationMode::AnotherFolder {
                 target_dir: out.to_string_lossy().into_owned(),
@@ -1616,6 +1772,7 @@ mod tests {
                     password: None,
                     archive_name: Some("Imagens".into()),
                     threads: None,
+                    volume_size_bytes: None,
                 },
             },
             ArchiveGroupInput {
@@ -1630,6 +1787,7 @@ mod tests {
                     password: None,
                     archive_name: Some("Documentos".into()),
                     threads: None,
+                    volume_size_bytes: None,
                 },
             },
         ];
@@ -1703,6 +1861,7 @@ mod tests {
                     password: None,
                     archive_name: Some("GrupoA".into()),
                     threads: None,
+                    volume_size_bytes: None,
                 },
             },
             ArchiveGroupInput {
@@ -1717,6 +1876,7 @@ mod tests {
                     password: None,
                     archive_name: Some("GrupoB".into()),
                     threads: None,
+                    volume_size_bytes: None,
                 },
             },
         ];

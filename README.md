@@ -7,14 +7,14 @@
 ## Key Features
 
 - **Smart Media Optimization**
-  - **Images:** convert to **AVIF** (with optional lossless mode), **WebP**, **JPEG**, or **PNG**, with an optional longest-side pixel ceiling to resize only photos above your limit.
-  - **Videos (Public Edition):** **AV1** encoding (CPU via SVT-AV1 or hardware acceleration when available — NVIDIA NVENC, Intel Quick Sync, AMD AMF on Windows, and VA-API/NVENC in Flatpak) and **VP9** (CPU). H.264 video and AAC audio are supported as inputs.
-  - **Audio:** convert to **Opus** or **MP3**.
+  - **Images:** convert to **AVIF** (with optional lossless mode), **WebP**, **JPEG**, or **PNG**, with animated image **FPS cap** & **deflicker** and an optional longest-side pixel ceiling to resize only photos above your limit.
+  - **Videos (Public Edition):** **AV1** encoding (CPU via SVT-AV1 or hardware acceleration when available — NVIDIA NVENC, Intel Quick Sync, AMD AMF on Windows, and VA-API/NVENC on Linux) and **VP9** (CPU). H.264 video and AAC audio are supported as inputs.
+  - **Audio:** convert to **Opus** or **MP3**, with optional **Convert to mono**.
   - **Smart Screening & Anti-Inflation Guard:** detects already-efficient media to preserve originals by default and discards any converted output that turns out larger on disk.
 - **Pre-Run Size Estimate with Real Sampling:** estimates final output size before starting and lets you run **Sample test** on real media segments and archived files.
 - **Lossless Metadata Editing & Stripping:** under **Keep original**, remove or edit metadata tags (title, author, date, and comment) without re-encoding pixels, media streams, orientation, or color profiles.
 - **Flexible Archiving & Custom Output:**
-  - Keep separate files or bundle into **`.zst` / `.tar.zst` (Zstandard)**, **`.7z` (Zstandard or LZMA2)**, or **`.zip` (Deflate)** with optional **AES-256** encryption.
+  - Keep separate files or bundle into **`.zst` / `.tar.zst` (Zstandard)**, **`.7z` (Zstandard or LZMA2)**, or **`.zip` (Deflate)** with optional **AES-256** encryption and multi-volume **split archives**.
   - In **Advanced Mode**, group outputs **by file type** or **by extension**, mix archives with loose files, or exclude specific items.
 - **Safe Destinations & Low-Disk-Space Mode:**
   - Save to a chosen folder, rename with `_omega`, or replace originals safely via the Recycle Bin after verification.
@@ -35,14 +35,28 @@ The Public Edition uses exclusively open/royalty-free encoders (**AV1**, **VP9**
 Download the binaries from **[Releases](https://github.com/Omega-devU/OmegaCompress/releases)**:
 
 ### Windows (x64)
-- **Installer:** run `OmegaCompress-Public_0.6.0_x64-setup.exe`. At the end of interactive setup, you can optionally add **Compress with OmegaCompress Public** and **Open in OmegaCompress Public** to Explorer's context menu (under *Show more options* on Windows 11).
-- **Portable:** extract `OmegaCompress-Public_0.6.0_x64-portatil.zip` and run `OmegaCompress.exe` inside the extracted folder.
+- **Installer:** run `OmegaCompress-Public_0.7.0_x64-setup.exe`. At the end of interactive setup, you can optionally add **Compress with OmegaCompress Public** and **Open in OmegaCompress Public** to Explorer's context menu (under *Show more options* on Windows 11).
+- **Portable:** extract `OmegaCompress-Public_0.7.0_x64-portable.zip` and run `OmegaCompress.exe` inside the extracted folder.
 
-### Linux (x86_64 · Flatpak)
+### Linux (x86_64 / amd64)
+
+- **Flatpak:**
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install --user ./OmegaCompress-Public_0.6.0_x86_64.flatpak
+flatpak install --user ./OmegaCompress-Public_0.7.0_x86_64.flatpak
 flatpak run com.omegacompress.public
+```
+
+- **RPM (Fedora / DNF):**
+```sh
+sudo dnf install ./OmegaCompress-Public_0.7.0_x86_64.rpm
+omegacompress-public
+```
+
+- **DEB (Ubuntu / Debian / APT):**
+```sh
+sudo apt install ./OmegaCompress-Public_0.7.0_amd64.deb
+omegacompress-public
 ```
 
 To add context menu actions to **Dolphin** (KDE), download `integrar-menu-linux.sh` from the Release and run:

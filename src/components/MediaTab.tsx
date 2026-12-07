@@ -1,3 +1,4 @@
+import { useSlidingIndicator } from "../utils/useSlidingIndicator";
 import { PUBLIC_EDITION } from "../utils/edition";
 import { CollapsibleSection } from "./CollapsibleSection";
 import {
@@ -6,7 +7,9 @@ import {
   computeSuggestedVideoVbrKbps,
   DEFAULT_IMAGE_PIXEL_CEILING,
   defaultCrf,
+  defaultImageSpeedForCodec,
   getLowerExtension,
+  getVideoPresetSpec,
   isAlreadyOptimizedImageFormat,
   imagePreservationHint,
   imagePreservationLabel,
@@ -16,16 +19,21 @@ import {
   mediaAction,
   originalBitrate,
   probeMediaDimensions,
+  supportsAnimatedImageControls,
 } from "../utils/media";
+import { AnimatedImageControls } from "./AnimatedImageControls";
+import { ImageFormatWarning } from "./ImageFormatWarning";
 import { ImagePixelCeilingInput } from "./ImagePixelCeilingInput";
 import { PngColorControls } from "./PngColorControls";
 import { MediaThumbnail } from "./MediaThumbnail";
 import { ChangeOriginalAction, OriginalActionSelect } from "./OriginalActionSelect";
 import { Modal } from "./Modal";
+import { SlidingPillTrack } from "./SlidingPillTrack";
 import { ResetButton } from "./ResetButton";
 import { QualityPresets } from "./QualityPresets";
 import {
   AlertTriangle,
+  ArrowUpDown,
   Check,
   ChevronDown,
   ChevronUp,
@@ -42,17 +50,20 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { type Dispatch, Fragment, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyGpuName, matchingGpuEncoders, openFileWithOs } from "../api";
 import { useI18n } from "../i18n";
+import type { MediaTabViewState } from "../utils/entryGroups";
 import {
   AudioCodecChoice,
   BatchEstimate,
   Category,
   ImageCodecChoice,
+  ImageDenoiseLevel,
   InputFileItem,
   MediaConfig,
   MetadataOverrides,
+  OriginalAction,
   ScaleClass,
   VideoAudioCodecChoice,
   VideoCodecFamily,
@@ -62,11 +73,11 @@ import { formatBytes, formatPercentSaved, getBasename, hasNoEstimatedSavings } f
 import { clampAdvancedThreads, maxAdvancedThreads } from "../utils/threads";
 import { EstimationBar } from "./EstimationBar";
 import { HoverTooltip } from "./HoverTooltip";
-import { ModeBadge } from "./ModeSwitch";
 import { PerFileMediaEditorModal } from "./PerFileMediaEditorModal";
 import {
   getAudioSliderZones,
   getImageSliderZones,
+  getImageSpeedSliderZones,
   getVideoCrfSliderZones,
   ZoneRangeSlider,
 } from "./ZoneRangeSlider";
@@ -83,8 +94,20 @@ interface MediaTabProps {
   onDismissGpuTip: () => void;
   hideGifTip?: boolean;
   onDismissGifTip?: () => void;
+  hideImageDenoiseTip?: boolean;
+  onDismissImageDenoiseTip?: () => void;
   onOriginalAction: ChangeOriginalAction;
   onToggleFileIncluded: (path: string, included: boolean) => void;
+  onSetPathsIncluded?: (paths: string[], included: boolean, originalAction?: OriginalAction) => void;
+  onRemovePaths?: (paths: string[]) => void;
+  onMultiSelectStateChange?: (active: boolean, selectedPaths: string[]) => void;
+  onRequestConfirm?: (request: {
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    destructive?: boolean;
+    action: () => void;
+  }) => void;
   requireCleanMetadata?: boolean;
   onChangeRequireCleanMetadata?: (checked: boolean) => void;
   estimate: BatchEstimate | null;
@@ -98,6 +121,8 @@ interface MediaTabProps {
   samplingItemPaths?: ReadonlySet<string>;
   disabled?: boolean;
   onGoToStatus?: () => void;
+  viewState: MediaTabViewState;
+  onChangeViewState: Dispatch<SetStateAction<MediaTabViewState>>;
 }
 
 const SCALE_CLASSES: { value: ScaleClass; label: string }[] = [
@@ -135,6 +160,7 @@ function MetadataControlRow({
   stripMetadata,
   onToggleStrip,
   showEdit,
+  advancedEdit = false,
   overrideCount,
   onOpenEdit,
   tooltipText,
@@ -144,6 +170,7 @@ function MetadataControlRow({
   stripMetadata: boolean;
   onToggleStrip: (checked: boolean) => void;
   showEdit: boolean;
+  advancedEdit?: boolean;
   overrideCount: number;
   onOpenEdit: () => void;
   tooltipText: string;
@@ -176,7 +203,7 @@ function MetadataControlRow({
 
       {showEdit && (
         <HoverTooltip
-          className="advanced-appear"
+          className={advancedEdit ? "advanced-appear advanced-option" : "advanced-appear"}
           content={tr(
             "Opcional: definir ou sobrescrever título, autor, data e comentário nos arquivos gerados.",
             "Optional: set or override title, author, date, and comment tags on output files.",
@@ -222,7 +249,7 @@ const ACCENT_PANEL_STYLES: Record<
       "border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/16 text-sky-800 dark:text-sky-200 shadow-xs",
     badge: "bg-sky-600 text-white dark:bg-sky-500",
     checkbox: "accent-sky-600",
-    rowBadge: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
+    rowBadge: "inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap bg-sky-500/10 text-sky-700 dark:text-sky-300",
     estText: "text-sky-700 dark:text-sky-300",
     selectBorder: "border-sky-500/50 hover:border-sky-500 focus-visible:ring-sky-500/30",
     selectActiveRow: "bg-sky-500/12 text-sky-800 dark:text-sky-200",
@@ -233,7 +260,7 @@ const ACCENT_PANEL_STYLES: Record<
       "border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/16 text-violet-800 dark:text-violet-200 shadow-xs",
     badge: "bg-violet-600 text-white dark:bg-violet-500",
     checkbox: "accent-violet-600",
-    rowBadge: "bg-violet-500/10 text-violet-700 dark:text-violet-300",
+    rowBadge: "inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap bg-violet-500/10 text-violet-700 dark:text-violet-300",
     estText: "text-violet-700 dark:text-violet-300",
     selectBorder: "border-violet-500/50 hover:border-violet-500 focus-visible:ring-violet-500/30",
     selectActiveRow: "bg-violet-500/12 text-violet-800 dark:text-violet-200",
@@ -244,7 +271,7 @@ const ACCENT_PANEL_STYLES: Record<
       "border-yellow-500/45 bg-yellow-400/12 hover:bg-yellow-400/20 text-yellow-800 dark:text-yellow-200 shadow-xs",
     badge: "bg-yellow-500 text-slate-950 dark:bg-yellow-400 dark:text-zinc-950",
     checkbox: "accent-yellow-500",
-    rowBadge: "bg-yellow-400/15 text-yellow-700 dark:text-yellow-300",
+    rowBadge: "inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap bg-yellow-400/15 text-yellow-700 dark:text-yellow-300",
     estText: "text-yellow-700 dark:text-yellow-300",
     selectBorder: "border-yellow-500/55 hover:border-yellow-500 focus-visible:ring-yellow-500/30",
     selectActiveRow: "bg-yellow-400/15 text-yellow-800 dark:text-yellow-200",
@@ -278,19 +305,26 @@ function FormatDropdownSelect<T extends string>({
 }) {
   const [open, setOpen] = useState(false);
   const [dropUp, setDropUp] = useState(false);
+  const [menuMaxHeight, setMenuMaxHeight] = useState<number>();
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    const scrollArea = containerRef.current?.closest(".tab-scroll");
+    const close = () => setOpen(false);
     const onMouseDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
     };
     document.addEventListener("mousedown", onMouseDown);
+    scrollArea?.addEventListener("scroll", close);
+    window.addEventListener("resize", close);
     return () => {
       document.removeEventListener("mousedown", onMouseDown);
+      scrollArea?.removeEventListener("scroll", close);
+      window.removeEventListener("resize", close);
     };
   }, [open]);
 
@@ -316,9 +350,18 @@ function FormatDropdownSelect<T extends string>({
       aria-expanded={open}
       onClick={() => {
         if (!open && containerRef.current) {
-          const rect = containerRef.current.getBoundingClientRect();
-          const spaceBelow = window.innerHeight - rect.bottom;
-          setDropUp(spaceBelow < 280 && rect.top > spaceBelow);
+          const container = containerRef.current;
+          const rect = container.getBoundingClientRect();
+          const scrollBounds = container.closest(".tab-scroll")?.getBoundingClientRect();
+          const areaTop = Math.max(0, scrollBounds?.top ?? 0);
+          const areaBottom = Math.min(window.innerHeight, scrollBounds?.bottom ?? window.innerHeight);
+          const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
+          const gap = rootFontSize * 0.375 + 4;
+          const above = rect.top - areaTop - gap;
+          const below = areaBottom - rect.bottom - gap;
+          const opensUp = below < rootFontSize * 18 && above > below;
+          setDropUp(opensUp);
+          setMenuMaxHeight(Math.max(0, opensUp ? above : below));
         }
         setOpen((v) => !v);
       }}
@@ -352,7 +395,9 @@ function FormatDropdownSelect<T extends string>({
   );
 
   return (
-    <div ref={containerRef} className="relative" onKeyDown={(event) => {
+    <div ref={containerRef} className="relative" onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+    }} onKeyDown={(event) => {
       const key = event.key;
       if (key === "Escape" && open) {
         event.preventDefault();
@@ -387,6 +432,7 @@ function FormatDropdownSelect<T extends string>({
       >
         <div
           role="listbox"
+          style={{ maxHeight: menuMaxHeight === undefined ? undefined : `min(18rem, ${menuMaxHeight}px)` }}
           className={`max-h-72 overflow-y-auto rounded-xl border border-slate-200 dark:border-zinc-700 bg-paper dark:bg-zinc-900 shadow-xl p-1 space-y-0.5 transition-all duration-150 ease-out ${
             dropUp ? "origin-bottom" : "origin-top"
           } ${
@@ -575,6 +621,7 @@ function DetectedMediaPanel({
   onToggleFileIncluded,
   onChangeConfig,
   config,
+  estimate,
   disabled,
   accent,
 }: {
@@ -585,24 +632,47 @@ function DetectedMediaPanel({
   onToggleFileIncluded: (path: string, included: boolean) => void;
   onChangeConfig?: (next: MediaConfig) => void;
   config: MediaConfig;
+  estimate?: BatchEstimate | null;
   disabled: boolean;
   accent: CardAccent;
 }) {
   const { tr } = useI18n();
+  const [visibleLimit, setVisibleLimit] = useState(50);
+  const [selectedFirst, setSelectedFirst] = useState(true);
+  const listRef = useRef<HTMLDivElement>(null);
+  const orderedItems = useMemo(() => {
+    const first: InputFileItem[] = [];
+    const last: InputFileItem[] = [];
+    for (const item of items) {
+      (item.included === selectedFirst ? first : last).push(item);
+    }
+    return first.concat(last);
+  }, [items, selectedFirst]);
+  const estimateByPath = useMemo(
+    () => new Map(estimate?.items.map((it) => [it.path, it]) ?? []),
+    [estimate],
+  );
+
+  useEffect(() => {
+    if (!open) setVisibleLimit(50);
+  }, [open]);
+
   if (items.length === 0) return null;
 
   const styles = ACCENT_PANEL_STYLES[accent];
   const selectedCount = items.filter((it) => it.included).length;
   const distinctExts = new Set(items.map((it) => getLowerExtension(it.path))).size;
+  const renderedItems = orderedItems.slice(0, visibleLimit);
 
   return (
     <div>
       <button
         type="button"
+        aria-expanded={open}
         onClick={onToggleOpen}
-        className={`w-full flex items-center justify-between px-3.5 py-2 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${styles.trigger}`}
+        className={`w-full flex items-center justify-between px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${styles.trigger}`}
       >
-        <span className="inline-flex items-center gap-2">
+        <span className="inline-flex items-center gap-2 pointer-events-none">
           <Eye className="w-4 h-4 shrink-0" />
           <span>{tr("Ver mídias selecionadas", "View selected media")}</span>
           <span
@@ -611,31 +681,74 @@ function DetectedMediaPanel({
             {selectedCount}/{items.length}
           </span>
         </span>
-        {open ? <ChevronUp className="w-4 h-4 shrink-0" /> : <ChevronDown className="w-4 h-4 shrink-0" />}
+        {open ? <ChevronUp className="w-4 h-4 shrink-0 pointer-events-none" /> : <ChevronDown className="w-4 h-4 shrink-0 pointer-events-none" />}
       </button>
 
-      <CollapsibleSection open={open}>
-        <div className="pt-2">
+      <CollapsibleSection open={open} unmountOnClose>
+        {() => <div className="pt-2">
           <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 overflow-hidden text-xs">
-            <div className="px-2.5 py-2 border-b border-slate-200 dark:border-zinc-800 text-[11px] text-slate-600 dark:text-zinc-400">
-              {tr(
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 border-b border-slate-200 dark:border-zinc-800 text-[11px] text-slate-600 dark:text-zinc-400">
+              <span>{tr(
                 "Desmarque para usar o padrão global (copiar original ou ignorar) ou escolher por arquivo.",
                 "Uncheck a file to use the global default (copy original or skip) or choose per file.",
+              )}</span>
+              {items.length > 1 && (
+                <button type="button"
+                  aria-label={tr("Ordenar mídias pela seleção", "Sort media by selection")}
+                  aria-pressed={selectedFirst}
+                  onClick={() => {
+                    setSelectedFirst((previous) => !previous);
+                    if (listRef.current) listRef.current.scrollTop = 0;
+                  }}
+                  className="ml-auto inline-flex items-center gap-1 rounded-md border border-slate-200 bg-paper px-2 py-1 font-semibold text-slate-700 transition-colors hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                >
+                  <ArrowUpDown className="size-3 text-emerald-500 pointer-events-none" aria-hidden="true" />
+                  {selectedFirst ? tr("Selecionadas primeiro", "Selected first") : tr("Desmarcadas primeiro", "Unselected first")}
+                </button>
               )}
             </div>
-            <div className="max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 px-2.5 py-1">
-              {items.map((item, idx) => {
+            <div
+              ref={listRef}
+              onScroll={(e) => {
+                if (visibleLimit >= items.length) return;
+                const el = e.currentTarget;
+                if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
+                  setVisibleLimit((prev) => Math.min(items.length, prev + 50));
+                }
+              }}
+              className="max-h-44 overflow-y-auto overflow-x-hidden divide-y divide-slate-100 dark:divide-zinc-800 px-2.5 py-1"
+            >
+              {renderedItems.map((item, idx) => {
                 const ext = getLowerExtension(item.path).toUpperCase() || item.probe.category.toUpperCase();
                 const prevExt =
                   idx > 0
-                    ? getLowerExtension(items[idx - 1].path).toUpperCase() ||
-                      items[idx - 1].probe.category.toUpperCase()
+                    ? getLowerExtension(renderedItems[idx - 1].path).toUpperCase() ||
+                      renderedItems[idx - 1].probe.category.toUpperCase()
                     : null;
                 const showTypeDivider = distinctExts > 1 && prevExt !== null && prevExt !== ext;
                 const itemAction = mediaAction(item, config);
                 const itemScale = config.fileOverrides?.[item.path]?.image?.scaleMode ?? config.image.scaleMode;
                 const resizing = itemAction === "convert" && imageExceedsPixelCeiling(item, imagePixelCeiling(itemScale));
                 const dimensions = item.probe.category === "Image" ? probeMediaDimensions(item.probe) : null;
+                const itemEst = estimateByPath.get(item.path);
+                const origBytes = item.probe.size_bytes;
+                const expectedLabel = (() => {
+                  if (itemAction === "skip") return tr("ignorado", "skipped");
+                  if (itemAction === "copy" || itemAction === "metadata") return formatBytes(origBytes);
+                  if (!itemEst) return null;
+                  if (itemEst.passthrough || (!config.allowLarger && origBytes > 0 && itemEst.min_bytes >= origBytes)) {
+                    return tr(`~${formatBytes(origBytes)} (original)`, `~${formatBytes(origBytes)} (original)`);
+                  }
+                  if (itemEst.min_bytes === itemEst.max_bytes) {
+                    return `~${formatBytes(itemEst.min_bytes)}`;
+                  }
+                  return `~${formatBytes(itemEst.min_bytes)}–${formatBytes(itemEst.max_bytes)}`;
+                })();
+                const expectedIsPositive =
+                  itemAction === "convert" &&
+                  itemEst != null &&
+                  !itemEst.passthrough &&
+                  itemEst.min_bytes < origBytes;
 
                 return (
                   <Fragment key={item.path}>
@@ -649,47 +762,78 @@ function DetectedMediaPanel({
                       </div>
                     )}
                     <div
+                      data-context-file-path={item.path}
+                      data-context-scope="media-panel"
                       onDoubleClick={(e) => {
                         if (
-                          e.target instanceof HTMLElement &&
+                          e.target instanceof Element &&
                           e.target.closest("button, input, select, textarea, a, label")
                         ) {
                           return;
                         }
                         void openFileWithOs(item.path);
                       }}
-                      className="py-1.5 flex items-center justify-between gap-2"
+                      className="py-2 flex flex-col gap-1.5 min-w-0"
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <input
-                          type="checkbox"
-                          disabled={disabled}
-                          checked={item.included}
-                          onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
-                          aria-label={getBasename(item.path)}
-                          className={`${styles.checkbox} shrink-0 cursor-pointer disabled:cursor-not-allowed`}
-                        />
-                        <MediaThumbnail path={item.path} category={item.probe.category} size="sm" title={tr("Clique duplo para abrir no aplicativo padrão", "Double-click to open in default app")} />
-                        <span
-                          className={`truncate select-none ${
-                            item.included ? "" : "text-slate-400 dark:text-zinc-500"
-                          }`}
-                          title={`${item.path} (${tr("Clique duplo para abrir", "Double-click to open")})`}
-                        >
-                          {getBasename(item.path)}
-                        </span>
-                        {dimensions && (
-                          <span className="shrink-0 text-[10px] text-slate-500 dark:text-zinc-400">
-                            {dimensions.width}×{dimensions.height}
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <label
+                            onClick={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            className="inline-flex items-center justify-center w-8 h-8 -ml-1.5 -my-1 rounded-lg hover:bg-slate-200/60 dark:hover:bg-zinc-800/70 cursor-pointer shrink-0 transition-colors"
+                            title={getBasename(item.path)}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={disabled}
+                              checked={item.included}
+                              onChange={(e) => onToggleFileIncluded(item.path, e.target.checked)}
+                              aria-label={getBasename(item.path)}
+                              className={`${styles.checkbox} checkbox-pop cursor-pointer disabled:cursor-not-allowed`}
+                            />
+                          </label>
+                          <MediaThumbnail path={item.path} category={item.probe.category} size="sm" title={tr("Clique duplo para abrir no aplicativo padrão", "Double-click to open in default app")} />
+                          <span
+                            className={`truncate min-w-0 select-none ${
+                              item.included ? "" : "text-slate-400 dark:text-zinc-500"
+                            }`}
+                            title={`${item.path} (${tr("Clique duplo para abrir", "Double-click to open")})`}
+                          >
+                            {getBasename(item.path)}
                           </span>
-                        )}
+                        </div>
+                        <div className="flex flex-col items-end shrink-0 leading-tight">
+                          <div className="flex items-center gap-1.5">
+                            {dimensions && (
+                              <span className="text-[10px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                                {dimensions.width}×{dimensions.height}
+                              </span>
+                            )}
+                            <span className="text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                              {formatBytes(item.probe.size_bytes)}
+                            </span>
+                          </div>
+                          {expectedLabel && (
+                            <span
+                              className={`text-[10px] tabular-nums font-medium ${
+                                expectedIsPositive
+                                  ? styles.estText
+                                  : "text-slate-400 dark:text-zinc-500"
+                              }`}
+                              title={tr("Tamanho final esperado", "Expected final size")}
+                            >
+                              → {expectedLabel}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <span className="flex items-center gap-1.5 shrink-0">
+                      <div className="pl-6 flex flex-wrap items-center justify-end gap-1.5 min-w-0">
                         {isAlreadyOptimizedImageFormat(item) && !resizing && item.included && onChangeConfig && (
                           <HoverTooltip
+                            className={itemAction === "convert" || itemAction === "metadata" ? "mr-auto" : undefined}
                             content={imagePreservationHint(item, tr)}
                           >
-                            <label className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[10px] font-semibold cursor-pointer select-none">
+                            <label className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[10px] font-semibold cursor-pointer select-none whitespace-nowrap">
                               <input
                                 type="checkbox"
                                 disabled={disabled}
@@ -719,7 +863,7 @@ function DetectedMediaPanel({
                           </HoverTooltip>
                         )}
                         {config.fileOverrides?.[item.path] && item.included && (
-                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
                             {tr("Personalizado", "Custom")}
                           </span>
                         )}
@@ -740,18 +884,71 @@ function DetectedMediaPanel({
                           />
                           </>
                         )}
-                        <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                          {formatBytes(item.probe.size_bytes)}
-                        </span>
-                      </span>
+                      </div>
                     </div>
                   </Fragment>
                 );
               })}
+              {visibleLimit < items.length && (
+                <div className="py-2 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                  <span>
+                    {tr(
+                      `Mostrando ${visibleLimit} de ${items.length}`,
+                      `Showing ${visibleLimit} of ${items.length}`,
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((prev) => Math.min(items.length, prev + 50))}
+                    className="font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                  >
+                    {tr("Carregar mais", "Load more")}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
-        </div>
+        </div>}
       </CollapsibleSection>
+    </div>
+  );
+}
+
+function MediaOperationSwitch({
+  enabled,
+  disabled,
+  onChange,
+}: {
+  enabled: boolean;
+  disabled: boolean;
+  onChange: (enabled: boolean) => void;
+}) {
+  const { tr } = useI18n();
+  const { ref, style } = useSlidingIndicator<HTMLDivElement>(
+    enabled ? "compress" : "original", 'button[aria-pressed="true"]',
+  );
+
+  return (
+    <div ref={ref} role="group" aria-label={tr("Operação de mídia", "Media operation")}
+      className="media-operation-switch relative isolate grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 text-xs dark:bg-zinc-800">
+      {style && (
+        <span aria-hidden="true" style={style}
+          className="media-operation-indicator pointer-events-none absolute left-0 top-0 rounded-lg bg-paper shadow-xs dark:bg-zinc-900" />
+      )}
+      {([true, false] as const).map((compress) => (
+        <button
+          key={String(compress)}
+          type="button"
+          disabled={disabled}
+          aria-pressed={enabled === compress}
+          onClick={() => onChange(compress)}
+          className={`relative z-10 rounded-lg px-1 py-1.5 font-medium cursor-pointer disabled:cursor-not-allowed transition-colors motion-reduce:transition-none ${
+            enabled === compress ? "text-slate-900 dark:text-white" : "text-slate-600 dark:text-zinc-400"
+          }`}
+        >
+          {compress ? tr("Comprimir", "Compress") : tr("Manter original", "Keep original")}
+        </button>
+      ))}
     </div>
   );
 }
@@ -768,8 +965,14 @@ export function MediaTab({
   onDismissGpuTip,
   hideGifTip = false,
   onDismissGifTip,
+  hideImageDenoiseTip = false,
+  onDismissImageDenoiseTip,
   onOriginalAction,
   onToggleFileIncluded,
+  onSetPathsIncluded,
+  onRemovePaths,
+  onMultiSelectStateChange,
+  onRequestConfirm,
   requireCleanMetadata = false,
   onChangeRequireCleanMetadata,
   estimate,
@@ -783,46 +986,79 @@ export function MediaTab({
   samplingItemPaths,
   disabled = false,
   onGoToStatus,
+  viewState,
+  onChangeViewState,
 }: MediaTabProps) {
   const { tr } = useI18n();
   const limitCpu = config.cpuThreads != null;
   const cpuThreads = clampAdvancedThreads(config.cpuThreads, systemThreads);
-  const [showImages, setShowImages] = useState(false);
-  const [showVideos, setShowVideos] = useState(false);
-  const [showAudios, setShowAudios] = useState(false);
-  const [dismissedImageWarnings, setDismissedImageWarnings] = useState<string[]>([]);
+  const { showImages, showVideos, showAudios, dismissedImageWarnings } = viewState;
+  const setShowImages = (next: boolean | ((v: boolean) => boolean)) =>
+    onChangeViewState((prev) => ({
+      ...prev,
+      showImages: typeof next === "function" ? next(prev.showImages) : next,
+    }));
+  const setShowVideos = (next: boolean | ((v: boolean) => boolean)) =>
+    onChangeViewState((prev) => ({
+      ...prev,
+      showVideos: typeof next === "function" ? next(prev.showVideos) : next,
+    }));
+  const setShowAudios = (next: boolean | ((v: boolean) => boolean)) =>
+    onChangeViewState((prev) => ({
+      ...prev,
+      showAudios: typeof next === "function" ? next(prev.showAudios) : next,
+    }));
+  const setDismissedImageWarnings = (next: (prevList: string[]) => string[]) =>
+    onChangeViewState((prev) => ({
+      ...prev,
+      dismissedImageWarnings: next(prev.dismissedImageWarnings),
+    }));
   const [editingMetaTarget, setEditingMetaTarget] = useState<"image" | "video" | "audio" | null>(
     null,
   );
   const [vbrDraft, setVbrDraft] = useState<string | null>(null);
   const [showPerFileModal, setShowPerFileModal] = useState(false);
   const [perFileInitialGroup, setPerFileInitialGroup] = useState<"resolution" | "fps" | null>(null);
-  const [localHideGifTip, setLocalHideGifTip] = useState(false);
-  const effectiveHideGifTip = hideGifTip || localHideGifTip;
   const isCatEstimating = (cat: Category) =>
     Boolean(estimating && (!estimatingScope || estimatingScope === "all" || estimatingScope === cat));
 
-  const images = files.filter((f) => f.probe.category === "Image");
-  const videos = files.filter((f) => f.probe.category === "Video");
-  const audios = files.filter((f) => f.probe.category === "Audio");
-
-  const imgBytes = images.reduce((a, f) => a + f.probe.size_bytes, 0);
-  const vidBytes = videos.reduce((a, f) => a + f.probe.size_bytes, 0);
-  const audBytes = audios.reduce((a, f) => a + f.probe.size_bytes, 0);
+  const { images, videos, audios, imgBytes, vidBytes, audBytes } = useMemo(() => {
+    const imgs: InputFileItem[] = [];
+    const vids: InputFileItem[] = [];
+    const auds: InputFileItem[] = [];
+    let ib = 0;
+    let vb = 0;
+    let ab = 0;
+    for (const f of files) {
+      if (f.probe.category === "Image") {
+        imgs.push(f);
+        ib += f.probe.size_bytes;
+      } else if (f.probe.category === "Video") {
+        vids.push(f);
+        vb += f.probe.size_bytes;
+      } else if (f.probe.category === "Audio") {
+        auds.push(f);
+        ab += f.probe.size_bytes;
+      }
+    }
+    return { images: imgs, videos: vids, audios: auds, imgBytes: ib, vidBytes: vb, audBytes: ab };
+  }, [files]);
 
   const codecFamily = config.video.codecFamily;
   const matchingGpus = matchingGpuEncoders(gpuEncoders, codecFamily);
   const av1Gpus = matchingGpuEncoders(gpuEncoders, "av1");
   const hevcGpus = matchingGpuEncoders(gpuEncoders, "hevc");
+  const vp9Gpus = matchingGpuEncoders(gpuEncoders, "vp9");
   const hasAv1Gpu = av1Gpus.length > 0;
   const hasHevcGpu = hevcGpus.length > 0;
+  const hasVp9Gpu = vp9Gpus.length > 0;
   const gpuAvailableForCodec = matchingGpus.length > 0;
   const activeGpuEncoder =
     config.video.selectedGpuEncoder && matchingGpus.includes(config.video.selectedGpuEncoder)
       ? config.video.selectedGpuEncoder
       : matchingGpus[0] ?? null;
 
-  const isUsingGpu = codecFamily !== "vp9" && config.video.preferGpu && gpuAvailableForCodec;
+  const isUsingGpu = config.video.preferGpu && gpuAvailableForCodec;
 
   const imageCodec: ImageCodecChoice = config.image.codec ?? (config.image.useLegacyWebp ? "webp" : "avif");
   const audioCodec: AudioCodecChoice =
@@ -849,8 +1085,8 @@ export function MediaTab({
     ? tr("A saída convertida será usada mesmo se ficar maior.", "The converted file will be used even if larger.")
     : tr("Se a conversão não reduzir o tamanho, o original será mantido.", "If conversion does not reduce the size, the original is kept.");
   const lowImageCompressionWarning = tr(
-    "Capacidade de compressão mais baixa:\nPNG (sem perdas) e JPEG (legado) reduzem muito menos o tamanho final do que AVIF e WebP.",
-    "Lower compression capability:\nPNG (lossless) and JPEG (legacy) achieve much smaller size reductions than AVIF and WebP.",
+    "Capacidade de compressão mais baixa:\nPNG e JPEG podem gerar arquivos maiores que AVIF e WebP.",
+    "Lower compression capability:\nPNG and JPEG can produce larger files than AVIF and WebP.",
   ) + " " + outputSizeHint;
 
   const mp4ContainerWarning = tr(
@@ -859,15 +1095,15 @@ export function MediaTab({
   );
 
   const webmBlockedReason =
-    codecFamily === "hevc"
+    codecFamily === "hevc" || codecFamily === "h264"
       ? tr(
-          "Incompatível com H.265/HEVC.\nSelecione AV1 ou VP9 em Formato de Vídeo para habilitar .webm.",
-          "Incompatible with H.265/HEVC.\nSelect AV1 or VP9 in Video Format to enable .webm.",
+          "Incompatível com H.265/HEVC e H.264.\nSelecione AV1 ou VP9 em Formato de Vídeo para habilitar .webm.",
+          "Incompatible with H.265/HEVC and H.264.\nSelect AV1 or VP9 in Video Format to enable .webm.",
         )
       : undefined;
 
   const effectiveVideoContainer: VideoOutputContainer =
-    codecFamily === "hevc" && config.video.outputContainer === "webm"
+    (codecFamily === "hevc" || codecFamily === "h264") && config.video.outputContainer === "webm"
       ? "auto"
       : (config.video.outputContainer ?? "auto");
 
@@ -1005,31 +1241,30 @@ export function MediaTab({
       value: "webp",
       label: "WebP",
       description: tr(
-        "Dispositivos e navegadores antigos · Rápido",
-        "Older devices & browsers · Fast",
+        "Comprime um pouco menos e pode ter qualidade ligeiramente menor que AVIF, mas é bem mais rápido",
+        "Compresses slightly less with slightly lower quality than AVIF, but is considerably faster",
       ),
-      badge: tr("Compatibilidade", "Compatibility"),
-      badgeTone: "neutral",
+      badge: tr("Padrão · Rápido", "Default · Fast"),
+      badgeTone: "accent",
     },
           {
             value: "jpeg" as const,
             label: "JPEG (.jpg)",
             description: tr(
-              "Formato clássico · Capacidade de compressão mais baixa",
-              "Classic format · Lower compression capability",
+              "Compatibilidade máxima · Comprime menos que AVIF e WebP",
+              "Maximum compatibility · Compresses less than AVIF and WebP",
             ),
-            badge: tr("Legado", "Legacy"),
+            badge: tr("Compatibilidade", "Compatibility"),
             badgeTone: "warning" as const,
             warningTooltip: lowImageCompressionWarning,
           },
           {
             value: "png" as const,
             label: "PNG (.png)",
-            description: tr(
-              "Sem perdas · Redução de tamanho muito inferior",
-              "Lossless · Much lower size reduction",
-            ),
-            badge: tr("Sem perdas", "Lossless"),
+            description: config.image.pngColorBits != null
+              ? tr("Reduz a precisão das cores", "Reduces color precision")
+              : tr("Preserva as cores originais", "Preserves original colors"),
+            badge: config.image.pngColorBits != null ? tr("Com perdas", "Lossy") : tr("Sem perdas", "Lossless"),
             badgeTone: "warning" as const,
             warningTooltip: lowImageCompressionWarning,
           },
@@ -1066,11 +1301,28 @@ export function MediaTab({
     {
       value: "vp9",
       label: "VP9",
+      description: hasVp9Gpu
+        ? tr(
+            "Ampla compatibilidade web · Aceleração por GPU disponível",
+            "Broad web compatibility · GPU acceleration available",
+          )
+        : tr(
+            "Reprodutores antigos e ampla compatibilidade web",
+            "Older players & broad web compatibility",
+          ),
+      badge: hasVp9Gpu
+        ? tr("GPU · Compatibilidade", "GPU · Compatibility")
+        : tr("Compatibilidade", "Compatibility"),
+      badgeTone: hasVp9Gpu ? "accent" : "neutral",
+    },
+    {
+      value: "h264",
+      label: "H.264 / AVC",
       description: tr(
-        "Reprodutores antigos e ampla compatibilidade web",
-        "Older players & broad web compatibility",
+        "Compatibilidade máxima · Comprime menos ou com menor qualidade que AV1, HEVC e VP9",
+        "Maximum compatibility · Compresses less or at lower quality than AV1, HEVC, and VP9",
       ),
-      badge: tr("Compatibilidade", "Compatibility"),
+      badge: tr("Legado", "Legacy"),
       badgeTone: "neutral",
     },
   ];
@@ -1109,13 +1361,13 @@ export function MediaTab({
 
   const imageScaleMode = config.image.scaleMode ?? "Original";
   const pixelCeiling = imagePixelCeiling(imageScaleMode);
-  const largePhotos = images.filter((item) => {
+  const largePhotos = useMemo(() => images.filter((item) => {
     if (!item.included) return false;
     const scale = config.fileOverrides?.[item.path]?.image?.scaleMode ?? imageScaleMode;
     return pixelCeiling === null
       ? imageExceedsPixelCeiling(item, DEFAULT_IMAGE_PIXEL_CEILING)
       : mediaAction(item, config) === "convert" && imageExceedsPixelCeiling(item, imagePixelCeiling(scale));
-  }).length;
+  }).length, [images, config, imageScaleMode, pixelCeiling]);
   const imageScaleKind =
     pixelCeiling !== null
       ? "pixels"
@@ -1159,12 +1411,28 @@ export function MediaTab({
   const clampedCrf = Math.min(rfMax, Math.max(rfMin, config.video.crfValue));
   const rfSliderValue = rfMin + rfMax - clampedCrf; // Moving right increases quality (lowers CRF)
 
+  const videoPresetSpec = getVideoPresetSpec(codecFamily, isUsingGpu, activeGpuEncoder);
+  const presetMin = videoPresetSpec.min;
+  const presetMax = videoPresetSpec.max;
+  const presetDefault = videoPresetSpec.defaultPreset;
+  const clampedPreset = Math.min(presetMax, Math.max(presetMin, config.video.preset));
+  const presetTag = videoPresetSpec.presetLabels[clampedPreset];
+
+  function resolveNextDefaultPreset(
+    nextFamily: VideoCodecFamily,
+    nextUsingGpu: boolean,
+    nextEncoder?: string | null,
+  ): number {
+    const nextSpec = getVideoPresetSpec(nextFamily, nextUsingGpu, nextEncoder);
+    return clampedPreset === presetDefault ? nextSpec.defaultPreset : config.video.preset;
+  }
+
   function switchCodecFamily(nextFamily: VideoCodecFamily) {
     if (disabled) return;
     const nextGpus = matchingGpuEncoders(gpuEncoders, nextFamily);
-    const nextUsingGpu = nextFamily !== "vp9" && nextGpus.length > 0;
+    const nextUsingGpu = nextGpus.length > 0;
     const nextContainer =
-      nextFamily === "hevc" && config.video.outputContainer === "webm"
+      (nextFamily === "hevc" || nextFamily === "h264") && config.video.outputContainer === "webm"
         ? "auto"
         : config.video.outputContainer;
     onChange({
@@ -1175,13 +1443,14 @@ export function MediaTab({
         preferGpu: nextUsingGpu,
         selectedGpuEncoder: nextGpus[0] ?? null,
         crfValue: defaultCrf(nextFamily, nextUsingGpu, effectiveVideoLongSide),
+        preset: resolveNextDefaultPreset(nextFamily, nextUsingGpu, nextGpus[0] ?? null),
         outputContainer: nextContainer,
       },
     });
   }
 
   const avifLosslessActive =
-    imageCodec === "avif" &&
+    (imageCodec === "avif" || imageCodec === "webp") &&
     (Boolean(config.image.avifLossless) || (config.image.quality ?? 0) >= 100);
   const imageZones = getImageSliderZones(imageCodec);
   const imageQualityMin = imageZones.min;
@@ -1198,42 +1467,25 @@ export function MediaTab({
     Math.max(audioZones.min, config.audio.bitrateKbps ?? audioZones.idealValue),
   );
 
-  const imageZeroGain = computeCategoryEstimateStats(estimate, "Image").zeroGain;
-  const videoZeroGain = computeCategoryEstimateStats(estimate, "Video").zeroGain;
-  const audioZeroGain = computeCategoryEstimateStats(estimate, "Audio").zeroGain;
-  const customOverrideCount = Object.keys(config.fileOverrides ?? {}).length;
+  const imageZeroGain = useMemo(() => computeCategoryEstimateStats(estimate, "Image").zeroGain, [estimate]);
+  const videoZeroGain = useMemo(() => computeCategoryEstimateStats(estimate, "Video").zeroGain, [estimate]);
+  const audioZeroGain = useMemo(() => computeCategoryEstimateStats(estimate, "Audio").zeroGain, [estimate]);
+  const customOverrideCount = useMemo(() => Object.keys(config.fileOverrides ?? {}).length, [config.fileOverrides]);
   function renderMediaOperation(section: "image" | "video" | "audio", accent: "sky" | "violet" | "yellow") {
     const options = config[section];
-    const current = options.enabled ? "compress" : "original";
     const formats = section === "image" ? "JPEG, PNG, WebP"
       : section === "video" ? "MP4, MOV, MKV, WebM" : "MP3, M4A, FLAC, OGG, Opus";
     return (
       <>
-        <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 dark:bg-zinc-800 p-1 text-xs">
-          {([
-            ["compress", tr("Comprimir", "Compress")],
-            ["original", tr("Manter original", "Keep original")],
-          ] as const).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              disabled={disabled}
-              aria-pressed={current === mode}
-              onClick={() => onChange((current) => ({
-                ...current,
-                [section]: { ...current[section], enabled: mode === "compress" },
-              }))}
-              className={`rounded-lg px-1 py-1.5 font-medium cursor-pointer disabled:cursor-not-allowed transition-colors ${
-                current === mode
-                  ? "bg-paper dark:bg-zinc-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-zinc-400"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        {current === "original" && (
+        <MediaOperationSwitch
+          enabled={options.enabled}
+          disabled={disabled}
+          onChange={(enabled) => onChange((current) => ({
+            ...current,
+            [section]: { ...current[section], enabled },
+          }))}
+        />
+        {!options.enabled && (
           <div className="space-y-2 rounded-xl border border-slate-200 p-2.5 text-xs dark:border-zinc-800">
             <MetadataControlRow
               stripMetadata={options.stripMetadata}
@@ -1329,13 +1581,12 @@ export function MediaTab({
         </div>
       )}
 
-      {/* Header & Mode Indicator */}
+      {/* Media tab header */}
       <div className="min-h-9 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-xl font-semibold text-slate-900 dark:text-zinc-100">
             {tr("Otimização Inteligente de Mídia", "Smart Media Optimization")}
           </h2>
-          <ModeBadge mode={config.mode} />
           <HoverTooltip
             content={tr(
               "Ajuste formato, aceleração por GPU e nível de compressão para suas imagens, vídeos e áudios.",
@@ -1366,7 +1617,7 @@ export function MediaTab({
 
       {/* 3 Conditional Cards */}
       <div
-        className={`grid grid-cols-1 lg:grid-cols-3 gap-4 items-start ${
+        className={`grid grid-cols-[repeat(auto-fit,minmax(min(100%,18.5rem),1fr))] gap-4 items-start ${
           disabled ? "opacity-75" : ""
         }`}
       >
@@ -1402,11 +1653,11 @@ export function MediaTab({
               />
             </div>
             <div className="ml-auto self-start w-7 shrink-0">
-              {dirtySections.includes("image") && <ResetButton disabled={disabled} onClick={() => onResetSection("image")} />}
+              <ResetButton visible={dirtySections.includes("image")} disabled={disabled} onClick={() => onResetSection("image")} />
             </div>
           </div>
 
-          {!effectiveHideGifTip &&
+          {!hideGifTip &&
             config.image.enabled &&
             imageCodec === "avif" &&
             (config.mode === "basic" || !avifLosslessActive) &&
@@ -1420,10 +1671,7 @@ export function MediaTab({
                 </p>
                 <button
                   type="button"
-                  onClick={() => {
-                    setLocalHideGifTip(true);
-                    onDismissGifTip?.();
-                  }}
+                  onClick={() => onDismissGifTip?.()}
                   aria-label={tr("Fechar aviso", "Dismiss notice")}
                   title={tr("Fechar aviso", "Dismiss notice")}
                   className="p-0.5 rounded-md hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 cursor-pointer shrink-0"
@@ -1441,6 +1689,7 @@ export function MediaTab({
             onToggleFileIncluded={onToggleFileIncluded}
             onChangeConfig={onChange}
             config={config}
+            estimate={estimate}
             disabled={disabled}
             accent="sky"
           />
@@ -1454,8 +1703,8 @@ export function MediaTab({
                   {tr("Formato de Imagem", "Image Format")}
                   <HoverTooltip
                     content={tr(
-                      "AVIF e WebP priorizam compressão. JPEG favorece compatibilidade e PNG preserva os pixels. GIF animado pode ser convertido em AVIF com perdas.",
-                      "AVIF and WebP prioritize compression. JPEG favors compatibility and PNG preserves pixels. Animated GIF can be converted to lossy AVIF.",
+                      "AVIF e WebP priorizam compressão. JPEG favorece compatibilidade e PNG permite ajustar a precisão das cores. GIF animado pode ser convertido em AVIF ou WebP.",
+                      "AVIF and WebP prioritize compression. JPEG favors compatibility and PNG supports adjustable color precision. Animated GIF can be converted to AVIF or WebP.",
                     )}
                   >
                     <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help" />
@@ -1473,33 +1722,39 @@ export function MediaTab({
                         ...config.image,
                         codec: nextCodec,
                         quality: defaultImageQualityForCodec(nextCodec),
-                        avifLossless: nextCodec === "avif" ? config.image.avifLossless : false,
+                        speed: defaultImageSpeedForCodec(nextCodec),
+                        denoise: nextCodec === "png" ? "off" : (config.image.denoise ?? "off"),
+                        avifLossless: false,
                         useLegacyWebp: nextCodec === "webp",
                       },
                     })
                   }
                 />
-                {(imageCodec === "jpeg" || imageCodec === "png") && !dismissedImageWarnings.includes(imageCodec) && (
-                  <div className="flex items-center gap-2">
-                  <HoverTooltip content={lowImageCompressionWarning} className="flex-1">
-                    <div className="w-full flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300 cursor-help">
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                      <span className="font-medium leading-snug">
-                        {tr(
-                          "Capacidade de compressão mais baixa (passe o mouse para detalhes)",
-                          "Lower compression capability (hover for details)",
-                        )}
-                      </span>
-                    </div>
-                  </HoverTooltip>
-                  <button type="button" aria-label={tr("Fechar aviso", "Dismiss warning")}
-                    onClick={() => setDismissedImageWarnings((previous) => [...previous, imageCodec])}
-                    className="shrink-0 rounded p-1.5 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300">
-                    <X className="size-4" aria-hidden="true" />
-                  </button>
-                  </div>
-                )}
+                <ImageFormatWarning
+                  codec={imageCodec}
+                  items={images.filter((item) => item.included && !config.fileOverrides?.[item.path]?.image)}
+                  showCompression
+                  dismissed={dismissedImageWarnings}
+                  onDismiss={(key) => setDismissedImageWarnings((previous) => [...previous, key])}
+                />
               </div>
+
+              {(imageCodec === "avif" || imageCodec === "webp") && images.some((item) =>
+                item.included && supportsAnimatedImageControls(item)) && (
+                <AnimatedImageControls
+                  image={config.image}
+                  disabled={disabled}
+                  lossless={config.mode === "advanced" && avifLosslessActive}
+                  onChange={(patch) => onChange((current) => ({
+                    ...current,
+                    image: {
+                      ...current.image,
+                      ...("maxAnimationFps" in patch ? { maxAnimationFps: patch.maxAnimationFps ?? undefined } : {}),
+                      ...("animationDeflicker" in patch ? { animationDeflicker: patch.animationDeflicker || undefined } : {}),
+                    },
+                  }))}
+                />
+              )}
 
               <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-2">
                 <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-sky-500 pl-2">
@@ -1511,8 +1766,8 @@ export function MediaTab({
                     content={
                       imageCodec === "png"
                         ? tr(
-                            "PNG sem perdas (Zlib 1 a 9):\nNível 6: rápido\nNível 8: equilibrado\nNível 9: maior compactação preservando 100% dos pixels",
-                            "Lossless PNG (Zlib 1 to 9):\nLevel 6: faster\nLevel 8: balanced\nLevel 9: higher compression keeping 100% of pixels",
+                            "O nível Zlib controla o esforço de compactação. Níveis maiores podem gerar arquivos menores. A precisão das cores controla as perdas.",
+                            "The Zlib level controls compression effort. Higher levels can produce smaller files. Color precision controls color loss.",
                           )
                         : imageCodec === "jpeg"
                           ? tr(
@@ -1543,7 +1798,7 @@ export function MediaTab({
                   <QualityPresets category="image" codec={imageCodec} value={config.image.tier} disabled={disabled}
                     onChange={(tier) => onChange({ ...config, image: { ...config.image, tier } })} />
                 ) : (
-                  <div className="advanced-appear space-y-2.5">
+                  <div className="advanced-appear advanced-option space-y-2.5">
                     <div className="space-y-1">
                       <div className="flex justify-between items-center gap-2">
                         <span className="text-slate-600 dark:text-zinc-300">
@@ -1594,7 +1849,7 @@ export function MediaTab({
                         rightLabel={
                           imageCodec === "png"
                             ? `9 (${tr("Maior compactação", "Best compression")})`
-                            : imageCodec === "avif"
+                            : imageCodec === "avif" || imageCodec === "webp"
                               ? tr("100 · Lossless", "100 · Lossless")
                               : `${imageQualityMax} (${tr("Maior qualidade", "Higher quality")})`
                         }
@@ -1604,7 +1859,10 @@ export function MediaTab({
                             image: {
                               ...config.image,
                               quality: val,
-                              avifLossless: imageCodec === "avif" ? val >= 100 : false,
+                              avifLossless:
+                                imageCodec === "avif" || imageCodec === "webp"
+                                  ? val >= 100
+                                  : false,
                             },
                           })
                         }
@@ -1626,14 +1884,157 @@ export function MediaTab({
                         <div className="w-full flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300 cursor-help">
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                           <span className="font-medium leading-snug">
-                            {tr(
-                              "AVIF Lossless ativo (100% sem perdas · passe o mouse para detalhes)",
-                              "AVIF Lossless active (100% lossless · hover for details)",
-                            )}
+                            {imageCodec === "webp"
+                              ? tr(
+                                  "WebP Lossless ativo (100% sem perdas)",
+                                  "WebP Lossless active (100% lossless)",
+                                )
+                              : tr(
+                                  "AVIF Lossless ativo (100% sem perdas)",
+                                  "AVIF Lossless active (100% lossless)",
+                                )}
                           </span>
                         </div>
                       </HoverTooltip>
                     )}
+
+                    {(imageCodec === "avif" || imageCodec === "webp") && (() => {
+                      const speedZones = getImageSpeedSliderZones(imageCodec);
+                      const clampedSpeed = Math.min(
+                        speedZones.max,
+                        Math.max(speedZones.min, config.image.speed ?? speedZones.idealValue),
+                      );
+                      return (
+                        <div className="pt-2 border-t border-slate-200/70 dark:border-zinc-800/70 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-300">
+                              <span>{tr("Preset de velocidade", "Speed preset")}</span>
+                              <HoverTooltip
+                                content={
+                                  imageCodec === "avif"
+                                    ? tr(
+                                        "avifenc -s (3 a 8): valores menores gastam muito mais tempo para poucos bytes extras; 5–6 entregam o melhor equilíbrio.",
+                                        "avifenc -s (3 to 8): lower values take much longer for tiny extra savings; 5–6 give the best balance.",
+                                      )
+                                    : tr(
+                                        "cwebp -m (2 a 6): método 6 (padrão) gera os menores arquivos e continua bem rápido em WebP; 4–6 são a faixa ideal.",
+                                        "cwebp -m (2 to 6): method 6 (default) yields the smallest files while staying fast in WebP; 4–6 is the sweet spot.",
+                                      )
+                                }
+                              >
+                                <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help" />
+                              </HoverTooltip>
+                            </span>
+                            <span className="font-semibold text-sky-700 dark:text-sky-300 tabular-nums">
+                              {clampedSpeed}
+                              {clampedSpeed === speedZones.idealValue
+                                ? tr(" · Padrão", " · Default")
+                                : ""}
+                            </span>
+                          </div>
+                          <ZoneRangeSlider
+                            min={speedZones.min}
+                            max={speedZones.max}
+                            step={speedZones.step}
+                            value={clampedSpeed}
+                            defaultValue={speedZones.idealValue}
+                            disabled={disabled}
+                            accent="sky"
+                            idealValue={speedZones.idealValue}
+                            idealRange={speedZones.idealRange}
+                            dangerLowEnd={speedZones.dangerLowEnd}
+                            dangerHighStart={speedZones.dangerHighStart}
+                            leftLabel={
+                              imageCodec === "avif"
+                                ? `3 (${tr("Lento", "Slower")})`
+                                : `2 (${tr("Mais rápido", "Faster")})`
+                            }
+                            idealLabel={
+                              imageCodec === "avif"
+                                ? tr("5–6 (Ideal)", "5–6 (Ideal)")
+                                : tr("6 (Ideal)", "6 (Ideal)")
+                            }
+                            rightLabel={
+                              imageCodec === "avif"
+                                ? `8 (${tr("Rápido", "Faster")})`
+                                : `6 (${tr("Melhor", "Best")})`
+                            }
+                            onChange={(val) =>
+                              onChange({
+                                ...config,
+                                image: { ...config.image, speed: val },
+                              })
+                            }
+                          />
+                        </div>
+                      );
+                    })()}
+
+                    {(() => {
+                      const denoiseDisabled = disabled || imageCodec === "png" || avifLosslessActive;
+                      const currentDenoise: ImageDenoiseLevel = denoiseDisabled
+                        ? "off"
+                        : (config.image.denoise ?? "off");
+                      const denoiseActive = currentDenoise !== "off";
+                      return (
+                        <div className="pt-2 border-t border-slate-200/70 dark:border-zinc-800/70 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
+                              <input
+                                type="checkbox"
+                                disabled={denoiseDisabled}
+                                checked={denoiseActive}
+                                onChange={(e) =>
+                                  onChange({
+                                    ...config,
+                                    image: {
+                                      ...config.image,
+                                      denoise: e.target.checked ? "light" : "off",
+                                    },
+                                  })
+                                }
+                                className="accent-sky-600 disabled:cursor-not-allowed"
+                              />
+                              <span>{tr("Redução de ruído", "Noise reduction")}</span>
+                              <HoverTooltip
+                                content={tr(
+                                  "Aplica redução leve de ruído: filtro bilateral que preserva contornos em imagens estáticas e hqdn3d entre quadros em GIFs/imagens animadas.",
+                                  "Applies light noise reduction: edge-preserving bilateral filter on static images and hqdn3d across frames on GIFs/animated images.",
+                                )}
+                              >
+                                <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help shrink-0" />
+                              </HoverTooltip>
+                            </label>
+                            {(imageCodec === "png" || avifLosslessActive) && (
+                              <span className="text-[10px] text-slate-400 dark:text-zinc-500">
+                                {tr("Indisponível em sem perdas", "Off in lossless mode")}
+                              </span>
+                            )}
+                          </div>
+                          {denoiseActive && !hideImageDenoiseTip && (
+                            <div className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-snug text-amber-800 dark:text-amber-300">
+                              <p>
+                                {tr(
+                                  "Melhor manter desativado se a imagem não tiver ruído aparente que você queira remover (pode suavizar texto, pixel art e texturas finas).",
+                                  "Better kept off if the image has no visible noise you want to remove (may soften text, pixel art, and fine textures).",
+                                )}
+                              </p>
+                              {onDismissImageDenoiseTip && (
+                                <button
+                                  type="button"
+                                  onClick={onDismissImageDenoiseTip}
+                                  aria-label={tr("Não exibir mais este aviso", "Dismiss noise reduction notice")}
+                                  title={tr("Parar de exibir este aviso", "Don't show this notice again")}
+                                  className="p-0.5 rounded-md hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 cursor-pointer shrink-0"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -1744,6 +2145,7 @@ export function MediaTab({
                     })
                   }
                   showEdit={config.mode === "advanced"}
+                  advancedEdit
                   overrideCount={countMetadataOverrides(config.image.metadataOverrides)}
                   onOpenEdit={() => setEditingMetaTarget("image")}
                   tooltipText={tr(
@@ -1790,7 +2192,7 @@ export function MediaTab({
               />
             </div>
             <div className="ml-auto self-start w-7 shrink-0">
-              {dirtySections.includes("video") && <ResetButton disabled={disabled} onClick={() => onResetSection("video")} />}
+              <ResetButton visible={dirtySections.includes("video")} disabled={disabled} onClick={() => onResetSection("video")} />
             </div>
           </div>
 
@@ -1801,6 +2203,7 @@ export function MediaTab({
             onOriginalAction={onOriginalAction}
             onToggleFileIncluded={onToggleFileIncluded}
             config={config}
+            estimate={estimate}
             disabled={disabled}
             accent="violet"
           />
@@ -1830,8 +2233,20 @@ export function MediaTab({
                   onChange={switchCodecFamily}
                 />
 
+                {codecFamily === "h264" && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300 leading-snug">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
+                    <span>
+                      {tr(
+                        "Modo legado (H.264): use apenas quando precisar de compatibilidade máxima. Comprime menos ou entrega menor qualidade por tamanho em relação a AV1, H.265/HEVC e VP9.",
+                        "Legacy mode (H.264): use only when maximum compatibility is needed. It compresses less or delivers lower quality per file size than AV1, H.265/HEVC, and VP9.",
+                      )}
+                    </span>
+                  </div>
+                )}
+
                 {config.mode === "advanced" && (
-                  <div className="advanced-appear pt-2 space-y-2 border-t border-slate-200/70 dark:border-zinc-800/70">
+                  <div className="advanced-appear advanced-option pt-2 space-y-2 border-t border-slate-200/70 dark:border-zinc-800/70">
                     <div className="space-y-1.5">
                       <span className="block text-[11px] font-semibold text-slate-600 dark:text-zinc-300">
                         {tr("Contêiner de saída", "Output container")}
@@ -1937,8 +2352,7 @@ export function MediaTab({
               </div>
 
               {/* Explicit Hardware (GPU) vs Processor (CPU) Toggle */}
-              {codecFamily !== "vp9" && (
-                <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-2.5 space-y-1.5">
+              <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-2.5 space-y-1.5">
                   <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
                     {tr("Processamento", "Processing")}
                     <HoverTooltip
@@ -1979,6 +2393,7 @@ export function MediaTab({
                               config.video.crfValue === videoCrfZones.idealCrf
                                 ? nextIdealCrf
                                 : config.video.crfValue,
+                            preset: resolveNextDefaultPreset(codecFamily, true, activeGpuEncoder),
                           },
                         });
                       }}
@@ -2015,6 +2430,7 @@ export function MediaTab({
                               config.video.crfValue === videoCrfZones.idealCrf
                                 ? nextIdealCrf
                                 : config.video.crfValue,
+                            preset: resolveNextDefaultPreset(codecFamily, false),
                           },
                         });
                       }}
@@ -2030,7 +2446,7 @@ export function MediaTab({
                           CPU
                         </span>
                         <span className="text-[10px] font-medium opacity-75 truncate">
-                          {codecFamily === "av1" ? "SVT-AV1" : "x265"}
+                          {codecFamily === "av1" ? "SVT-AV1" : codecFamily === "hevc" ? "x265" : codecFamily === "vp9" ? "libvpx" : "x264"}
                         </span>
                       </div>
                     </button>
@@ -2052,7 +2468,11 @@ export function MediaTab({
                       onChange={(e) =>
                         onChange({
                           ...config,
-                          video: { ...config.video, selectedGpuEncoder: e.target.value },
+                          video: {
+                            ...config.video,
+                            selectedGpuEncoder: e.target.value,
+                            preset: resolveNextDefaultPreset(codecFamily, isUsingGpu, e.target.value),
+                          },
                         })
                       }
                       className="w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-800 px-2.5 py-1.5 text-xs disabled:cursor-not-allowed"
@@ -2088,6 +2508,7 @@ export function MediaTab({
                                   preferGpu: true,
                                   selectedGpuEncoder: hevcGpus[0],
                                   crfValue: defaultCrf("hevc", true, effectiveVideoLongSide),
+                                  preset: resolveNextDefaultPreset("hevc", true, hevcGpus[0]),
                                   outputContainer:
                                     config.video.outputContainer === "webm"
                                       ? "auto"
@@ -2114,7 +2535,6 @@ export function MediaTab({
                     </div>
                   )}
                 </div>
-              )}
 
               {/* Standard vs Advanced Quality */}
               {config.mode === "basic" ? (
@@ -2141,7 +2561,7 @@ export function MediaTab({
                     onChange={(tier) => onChange({ ...config, video: { ...config.video, tier } })} />
                 </div>
               ) : (
-                <div className="advanced-appear rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-3">
+                <div className="advanced-appear advanced-option rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-3 space-y-3">
                   <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
                     {tr("Qualidade e Velocidade", "Quality & Speed")}
                   </span>
@@ -2295,17 +2715,22 @@ export function MediaTab({
                     </div>
                   ) : (
                     <>
-                      <div className="grid grid-cols-2 gap-1.5">
+                      <SlidingPillTrack
+                        selection={config.video.rateMode}
+                        indicatorClassName="rounded-lg border border-violet-500 bg-violet-500/10"
+                        className="grid grid-cols-2 gap-1.5"
+                      >
                         <button
                           type="button"
                           disabled={disabled}
+                          aria-pressed={config.video.rateMode === "crf"}
                           onClick={() =>
                             onChange({ ...config, video: { ...config.video, rateMode: "crf" } })
                           }
-                          className={`py-1.5 px-2 rounded-lg border font-medium cursor-pointer disabled:cursor-not-allowed ${
+                          className={`relative z-10 py-1.5 px-2 rounded-lg border font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
                             config.video.rateMode === "crf"
-                              ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                              : "border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900"
+                              ? "border-transparent bg-transparent text-violet-700 dark:text-violet-300"
+                              : "border-slate-200 dark:border-zinc-800 bg-paper/70 dark:bg-zinc-900/70"
                           }`}
                         >
                           {tr("Qualidade Constante", "Constant Quality")}
@@ -2313,18 +2738,19 @@ export function MediaTab({
                         <button
                           type="button"
                           disabled={disabled}
+                          aria-pressed={config.video.rateMode === "vbr"}
                           onClick={() =>
                             onChange({ ...config, video: { ...config.video, rateMode: "vbr" } })
                           }
-                          className={`py-1.5 px-2 rounded-lg border font-medium cursor-pointer disabled:cursor-not-allowed ${
+                          className={`relative z-10 py-1.5 px-2 rounded-lg border font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
                             config.video.rateMode === "vbr"
-                              ? "border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                              : "border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900"
+                              ? "border-transparent bg-transparent text-violet-700 dark:text-violet-300"
+                              : "border-slate-200 dark:border-zinc-800 bg-paper/70 dark:bg-zinc-900/70"
                           }`}
                         >
                           {tr("Taxa Média (VBR)", "Average Bitrate (VBR)")}
                         </button>
-                      </div>
+                      </SlidingPillTrack>
 
                       {config.video.rateMode === "crf" ? (
                         <div className="space-y-1">
@@ -2494,76 +2920,90 @@ export function MediaTab({
                     <div className="flex justify-between items-center">
                       <span className="inline-flex items-center gap-1.5">
                         {tr("Velocidade de Codificação", "Encoding Speed")}
-                        <HoverTooltip
-                          content={
-                            isUsingGpu
-                              ? tr(
-                                  "Controla o preset da GPU:\nslow/p7: mais lento e menor arquivo\nfast/p3: mais rápido",
-                                  "Controls the GPU preset:\nslow/p7: slower & smaller file\nfast/p3: faster",
-                                )
-                              : tr(
-                                  "Controla o preset da CPU:\n5: mais lento e menor arquivo\n7: equilibrado\n9: mais rápido",
-                                  "Controls the CPU preset:\n5: slowest & smallest file\n7: balanced\n9: fastest",
-                                )
-                          }
-                        >
+                        <HoverTooltip content={tr(videoPresetSpec.tooltipPt, videoPresetSpec.tooltipEn)}>
                           <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help" />
                         </HoverTooltip>
                       </span>
                       <span className="font-semibold">
-                        {codecFamily === "vp9"
-                          ? Math.min(4, Math.max(2, config.video.preset))
-                          : Math.min(9, Math.max(5, config.video.preset))}
-                        {codecFamily !== "vp9" && config.video.preset === 7
-                          ? tr(" · Equilibrado", " · Balanced")
-                          : ""}
+                        {clampedPreset}
+                        {presetTag ? ` · ${presetTag}` : ""}
+                        {videoPresetSpec.isVp9 && clampedPreset === presetDefault
+                          ? tr(" · Padrão", " · Default")
+                          : !videoPresetSpec.isVp9 && clampedPreset === presetDefault
+                            ? tr(" · Equilibrado", " · Balanced")
+                            : ""}
                       </span>
                     </div>
                     <div className="flex items-center gap-1 min-h-5">
-                      <input
-                        type="range"
-                        disabled={disabled}
-                        min={codecFamily === "vp9" ? 2 : 5}
-                        max={codecFamily === "vp9" ? 4 : 9}
-                        value={
-                          codecFamily === "vp9"
-                            ? Math.min(4, Math.max(2, config.video.preset))
-                            : Math.min(9, Math.max(5, config.video.preset))
-                        }
-                        onChange={(e) =>
-                          onChange({
-                            ...config,
-                            video: { ...config.video, preset: Number(e.target.value) },
-                          })
-                        }
-                        className="flex-1 min-w-0 accent-violet-600 cursor-pointer disabled:cursor-not-allowed"
-                      />
-                      <span className="inline-flex w-5 shrink-0">
-                        {Math.min(codecFamily === "vp9" ? 4 : 9, config.video.preset) !==
-                          (codecFamily === "vp9" ? 4 : 7) && (
-                          <ResetButton
-                            small
-                            disabled={disabled}
-                            onClick={() =>
-                              onChange({
-                                ...config,
-                                video: {
-                                  ...config.video,
-                                  preset: codecFamily === "vp9" ? 4 : 7,
-                                },
-                              })
-                            }
-                          />
+                      <div className="relative flex-1 flex items-center min-w-0">
+                        <input
+                          type="range"
+                          disabled={disabled}
+                          min={presetMin}
+                          max={presetMax}
+                          value={clampedPreset}
+                          onChange={(e) =>
+                            onChange({
+                              ...config,
+                              video: { ...config.video, preset: Number(e.target.value) },
+                            })
+                          }
+                          className="w-full min-w-0 accent-violet-600 cursor-pointer disabled:cursor-not-allowed"
+                        />
+                        {!videoPresetSpec.isVp9 && (
+                          <span aria-hidden="true" className="pointer-events-none absolute inset-x-2 -bottom-0.5">
+                            <span
+                              className="absolute h-1.5 w-0.5 -translate-x-1/2 bg-emerald-600 dark:bg-emerald-400"
+                              style={{
+                                left: `${((presetDefault - presetMin) / Math.max(1, presetMax - presetMin)) * 100}%`,
+                              }}
+                            />
+                          </span>
                         )}
+                      </div>
+                      <span className="inline-flex w-5 shrink-0">
+                        <ResetButton
+                          visible={clampedPreset !== presetDefault}
+                          small
+                          disabled={disabled}
+                          onClick={() =>
+                            onChange({
+                              ...config,
+                              video: {
+                                ...config.video,
+                                preset: presetDefault,
+                              },
+                            })
+                          }
+                        />
                       </span>
                     </div>
-                    {codecFamily !== "vp9" && (
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>{tr("Mais lento / Eficiente", "Slower / Efficient")}</span>
-                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                    {videoPresetSpec.isVp9 ? (
+                      <div className="mr-6 flex justify-between text-[10px] text-slate-400">
+                        <span>{tr("2 (Mais lento)", "2 (Slower)")}</span>
+                        <span>{tr("4 (Padrão / Rápido)", "4 (Default / Faster)")}</span>
+                      </div>
+                    ) : (
+                      <div className="mr-6 flex items-center justify-between gap-2 text-[10px] text-slate-400 select-none">
+                        <span className="truncate">{tr("Mais lento", "Slower")}</span>
+                        <button
+                          type="button"
+                          data-testid="global-video-preset-balanced-label"
+                          disabled={disabled}
+                          onClick={() =>
+                            onChange({
+                              ...config,
+                              video: {
+                                ...config.video,
+                                preset: presetDefault,
+                              },
+                            })
+                          }
+                          className="shrink-0 px-1.5 py-0.5 -mx-1.5 -my-0.5 rounded font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                        >
                           {tr("Equilibrado", "Balanced")}
-                        </span>
-                        <span>{tr("Mais rápido", "Faster")}</span>
+                        </button>
+                        <span className="truncate text-right">{tr("Mais rápido", "Faster")}</span>
                       </div>
                     )}
                   </div>
@@ -2664,7 +3104,7 @@ export function MediaTab({
                 </div>
 
                 {config.mode === "advanced" && (
-                  <div className="advanced-appear pt-2 border-t border-slate-200/70 dark:border-zinc-800/70 space-y-1.5">
+                  <div className="advanced-appear advanced-option pt-2 border-t border-slate-200/70 dark:border-zinc-800/70 space-y-1.5">
                     <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
                       {tr("Taxa de Quadros (FPS)", "Frame Rate (FPS)")}
                       <HoverTooltip
@@ -2706,7 +3146,7 @@ export function MediaTab({
 
               <div className="rounded-xl bg-slate-50/90 dark:bg-zinc-950/45 border border-slate-200/80 dark:border-zinc-800/80 p-2.5 space-y-2">
                 {config.mode === "advanced" && (
-                  <label className="advanced-appear flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
+                  <label className="advanced-appear advanced-option flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-zinc-300">
                     <input
                       type="checkbox"
                       disabled={disabled}
@@ -2719,11 +3159,11 @@ export function MediaTab({
                       }
                       className="accent-violet-600 disabled:cursor-not-allowed"
                     />
-                    <span>{tr("Redução leve de ruído", "Light noise reduction")}</span>
+                    <span>{tr("Redução de ruído", "Noise reduction")}</span>
                     <HoverTooltip
                       content={tr(
-                        "Usa o filtro hqdn3d do FFmpeg.\nSuaviza granulação sutil, podendo reduzir o arquivo (5%–15%) sem perder qualidade visual.",
-                        "Uses FFmpeg's hqdn3d filter.\nSmooths subtle film grain, potentially reducing size (5%–15%) without losing visual quality.",
+                        "Usa o filtro hqdn3d (redução leve) do FFmpeg.\nSuaviza granulação sutil, podendo reduzir o arquivo (5%–15%) sem perder qualidade visual.",
+                        "Uses FFmpeg's light hqdn3d filter.\nSmooths subtle film grain, potentially reducing size (5%–15%) without losing visual quality.",
                       )}
                     >
                       <HelpCircle className="w-3.5 h-3.5 text-slate-400 cursor-help shrink-0" />
@@ -2740,6 +3180,7 @@ export function MediaTab({
                     })
                   }
                   showEdit={config.mode === "advanced"}
+                  advancedEdit
                   overrideCount={countMetadataOverrides(config.video.metadataOverrides)}
                   onOpenEdit={() => setEditingMetaTarget("video")}
                   tooltipText={
@@ -2793,7 +3234,7 @@ export function MediaTab({
               />
             </div>
             <div className="ml-auto self-start w-7 shrink-0">
-              {dirtySections.includes("audio") && <ResetButton disabled={disabled} onClick={() => onResetSection("audio")} />}
+              <ResetButton visible={dirtySections.includes("audio")} disabled={disabled} onClick={() => onResetSection("audio")} />
             </div>
           </div>
 
@@ -2804,6 +3245,7 @@ export function MediaTab({
             onOriginalAction={onOriginalAction}
             onToggleFileIncluded={onToggleFileIncluded}
             config={config}
+            estimate={estimate}
             disabled={disabled}
             accent="yellow"
           />
@@ -2870,7 +3312,7 @@ export function MediaTab({
                   <QualityPresets category="audio" codec={audioCodec} value={config.audio.tier} disabled={disabled}
                     onChange={(tier) => onChange({ ...config, audio: { ...config.audio, tier } })} />
                 ) : (
-                  <div className="advanced-appear space-y-1">
+                  <div className="advanced-appear advanced-option space-y-1">
                     <div className="flex justify-between items-center">
                       <span className="text-slate-600 dark:text-zinc-300">
                         {tr("Taxa de bits (estéreo)", "Bitrate (stereo)")}
@@ -2927,6 +3369,14 @@ export function MediaTab({
                     </div>
                   )}
 
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer">
+                  <input type="checkbox" disabled={disabled} checked={config.audio.mono === true}
+                    onChange={(event) => {
+                      const mono = event.target.checked || undefined;
+                      onChange((current) => ({ ...current, audio: { ...current.audio, mono } }));
+                    }} className="accent-yellow-500" />
+                  {tr("Converter para mono", "Convert to mono")}
+                </label>
                 <MetadataControlRow
                   stripMetadata={config.audio.stripMetadata}
                   onToggleStrip={(checked) =>
@@ -2936,6 +3386,7 @@ export function MediaTab({
                     })
                   }
                   showEdit={config.mode === "advanced"}
+                  advancedEdit
                   overrideCount={countMetadataOverrides(config.audio.metadataOverrides)}
                   onOpenEdit={() => setEditingMetaTarget("audio")}
                   tooltipText={tr(
@@ -2952,7 +3403,7 @@ export function MediaTab({
       </div>
 
       {config.mode === "advanced" && /Windows|Linux/.test(navigator.userAgent) && (
-        <div className="advanced-appear space-y-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-paper/90 dark:bg-zinc-900/90 px-4 py-2.5 text-xs text-slate-700 dark:text-zinc-300">
+        <div className="advanced-appear advanced-option space-y-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-paper/90 dark:bg-zinc-900/90 px-4 py-2.5 text-xs text-slate-700 dark:text-zinc-300">
           <HoverTooltip
             content={tr(
               "Usar menos threads pode deixar o computador mais responsivo. A codificação por CPU pode demorar consideravelmente mais.",
@@ -2987,15 +3438,14 @@ export function MediaTab({
                   onChange={(event) => onChange({ ...config, cpuThreads: event.target.valueAsNumber })}
                 />
                 <span className="inline-flex w-5 shrink-0">
-                  {cpuThreads !== clampAdvancedThreads(null, systemThreads) && (
-                    <ResetButton
-                      small
-                      disabled={disabled}
-                      onClick={() =>
-                        onChange({ ...config, cpuThreads: clampAdvancedThreads(null, systemThreads) })
-                      }
-                    />
-                  )}
+                  <ResetButton
+                    visible={cpuThreads !== clampAdvancedThreads(null, systemThreads)}
+                    small
+                    disabled={disabled}
+                    onClick={() =>
+                      onChange({ ...config, cpuThreads: clampAdvancedThreads(null, systemThreads) })
+                    }
+                  />
                 </span>
               </div>
             </div>
@@ -3050,16 +3500,21 @@ export function MediaTab({
                 "Unchecked or Keep-original media",
               )}
             </span>
-            <div className="inline-flex rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-950/60 p-0.5 text-[11px]">
+            <SlidingPillTrack
+              selection={config.originalAction}
+              indicatorClassName="rounded-md bg-emerald-600 shadow-xs"
+              className="inline-flex rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-950/60 p-0.5 text-[11px]"
+            >
               {(["copy", "skip"] as const).map((action) => (
                 <button
                   key={action}
                   type="button"
                   disabled={disabled}
+                  aria-pressed={config.originalAction === action}
                   onClick={() => onChange({ ...config, originalAction: action })}
-                  className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                  className={`relative z-10 px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed ${
                     config.originalAction === action
-                      ? "bg-emerald-600 text-white shadow-xs"
+                      ? "text-white"
                       : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
                   }`}
                 >
@@ -3068,7 +3523,7 @@ export function MediaTab({
                     : tr("Ignorar na saída", "Skip in output")}
                 </button>
               ))}
-            </div>
+            </SlidingPillTrack>
           </div>
         </HoverTooltip>
 
@@ -3178,11 +3633,12 @@ export function MediaTab({
               return (
                 <div className="space-y-2.5 text-xs">
                   <div>
-                    <label className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                    <label htmlFor="media-metadata-title" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
                       {tr("Título", "Title")}
                     </label>
                     <input
                       type="text"
+                      id="media-metadata-title"
                       value={currentMeta.title}
                       onChange={(e) => updateField("title", e.target.value)}
                       placeholder={tr("Opcional", "Optional")}
@@ -3191,11 +3647,12 @@ export function MediaTab({
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
-                      <label className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                      <label htmlFor="media-metadata-artist" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
                         {tr("Autor / Artista", "Author / Artist")}
                       </label>
                       <input
                         type="text"
+                        id="media-metadata-artist"
                         value={currentMeta.artist}
                         onChange={(e) => updateField("artist", e.target.value)}
                         placeholder={tr("Opcional", "Optional")}
@@ -3203,11 +3660,12 @@ export function MediaTab({
                       />
                     </div>
                     <div>
-                      <label className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                      <label htmlFor="media-metadata-date" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
                         {tr("Ano / Data", "Year / Date")}
                       </label>
                       <input
                         type="text"
+                        id="media-metadata-date"
                         value={currentMeta.date}
                         onChange={(e) => updateField("date", e.target.value)}
                         placeholder="2026"
@@ -3217,11 +3675,12 @@ export function MediaTab({
                   </div>
                   {editingMetaTarget !== "image" && (
                     <div>
-                      <label className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                      <label htmlFor="media-metadata-album" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
                         {tr("Álbum / Projeto", "Album / Project")}
                       </label>
                       <input
                         type="text"
+                        id="media-metadata-album"
                         value={currentMeta.album}
                         onChange={(e) => updateField("album", e.target.value)}
                         placeholder={tr("Opcional", "Optional")}
@@ -3230,11 +3689,12 @@ export function MediaTab({
                     </div>
                   )}
                   <div>
-                    <label className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                    <label htmlFor="media-metadata-comment" className="block font-medium text-slate-700 dark:text-zinc-300 mb-1">
                       {tr("Comentário", "Comment")}
                     </label>
                     <input
                       type="text"
+                      id="media-metadata-comment"
                       value={currentMeta.comment}
                       onChange={(e) => updateField("comment", e.target.value)}
                       placeholder={tr("Opcional", "Optional")}
@@ -3280,25 +3740,35 @@ export function MediaTab({
       )}
 
       {/* Per-File Individual Editor Modal (Advanced Mode) */}
-      <PerFileMediaEditorModal
-        open={showPerFileModal}
-        onClose={() => {
-          setShowPerFileModal(false);
-          setPerFileInitialGroup(null);
-        }}
-        initialPrimaryGroup={perFileInitialGroup}
-        files={files}
-        gpuEncoders={gpuEncoders}
-        config={config}
-        onChange={onChange}
-        onOriginalAction={onOriginalAction}
-        onToggleFileIncluded={onToggleFileIncluded}
-        estimate={estimate}
-        estimating={estimating}
-        onSampleSingleItem={onSampleSingleItem}
-        samplingItemPaths={samplingItemPaths}
-        disabled={disabled}
-      />
+      {showPerFileModal && (
+        <PerFileMediaEditorModal
+          open={showPerFileModal}
+          onClose={() => {
+            setShowPerFileModal(false);
+            setPerFileInitialGroup(null);
+          }}
+          initialPrimaryGroup={perFileInitialGroup}
+          files={files}
+          gpuEncoders={gpuEncoders}
+          config={config}
+          onChange={onChange}
+          onOriginalAction={onOriginalAction}
+          onToggleFileIncluded={onToggleFileIncluded}
+          onSetPathsIncluded={onSetPathsIncluded}
+          onRemovePaths={onRemovePaths}
+          onMultiSelectStateChange={onMultiSelectStateChange}
+          onRequestConfirm={onRequestConfirm}
+          filter={viewState.perFileFilter}
+          onChangeFilter={(nextFilter) =>
+            onChangeViewState((prev) => ({ ...prev, perFileFilter: nextFilter }))
+          }
+          estimate={estimate}
+          estimating={estimating}
+          onSampleSingleItem={onSampleSingleItem}
+          samplingItemPaths={samplingItemPaths}
+          disabled={disabled}
+        />
+      )}
     </div>
   );
 }

@@ -12,8 +12,8 @@ use tokio::sync::watch;
 
 use crate::media::encoder::{
     animated_avif_command, audio_output_ext, build_audio_ffmpeg_args, build_image_args_with_scale,
-    build_static_image_decode_png_args, build_video_ffmpeg_args_with_upscale, image_output_ext,
-    needs_intermediate_png_for_image, resolve_video_output_container_for_codec,
+    build_static_image_decode_png_args_with_denoise, build_video_ffmpeg_args_with_upscale,
+    image_output_ext, needs_intermediate_png_for_image, resolve_video_output_container_for_codec,
     video_output_ext_for_video_options, OpusCoverInput,
 };
 use crate::media::probe::{
@@ -42,7 +42,13 @@ pub enum VideoCodec {
     HevcNvenc,
     HevcQsv,
     HevcAmf,
+    H264Cpu,
+    H264Nvenc,
+    H264Qsv,
+    H264Amf,
     Vp9,
+    Vp9Qsv,
+    Vp9Vaapi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +130,8 @@ pub struct AudioOptions {
     pub enabled: bool,
     pub codec: AudioCodec,
     pub tier: QualityTier,
+    #[serde(default)]
+    pub mono: bool,
     pub strip_metadata: bool,
     #[serde(default)]
     pub metadata_overrides: MetadataOverrides,
@@ -138,6 +146,15 @@ pub enum ImageCodec {
     Webp,
     Jpeg,
     Png,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageDenoiseLevel {
+    #[default]
+    Off,
+    Light,
+    Moderate,
 }
 
 fn default_keep_optimized_formats() -> bool {
@@ -159,6 +176,12 @@ pub struct ImageOptions {
     #[serde(default)]
     pub quality: Option<u8>,
     #[serde(default)]
+    pub speed: Option<u8>,
+    #[serde(default)]
+    pub denoise: ImageDenoiseLevel,
+    #[serde(default)]
+    pub animation: AnimationOptions,
+    #[serde(default)]
     pub avif_lossless: bool,
     #[serde(default)]
     pub png_color_bits: Option<u8>,
@@ -166,6 +189,31 @@ pub struct ImageOptions {
     pub keep_optimized_formats: bool,
     #[serde(default = "default_image_scale")]
     pub scale: ScaleMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnimationOptions {
+    pub max_fps: Option<u32>,
+    pub deflicker: bool,
+}
+
+impl ImageOptions {
+    pub fn animation_fps(&self) -> Option<u32> {
+        matches!(self.codec, ImageCodec::Avif | ImageCodec::Webp)
+            .then_some(self.animation.max_fps)
+            .flatten()
+            .filter(|fps| (1..=60).contains(fps))
+    }
+
+    pub fn animation_deflicker(&self) -> bool {
+        matches!(self.codec, ImageCodec::Avif | ImageCodec::Webp)
+            && !self.avif_lossless && self.quality.is_none_or(|q| q < 100)
+            && self.animation.deflicker
+    }
+
+    pub fn transforms_animation(&self) -> bool {
+        self.animation_fps().is_some() || self.animation_deflicker()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,7 +431,12 @@ pub fn is_optimizable_image(path: &str, format_name: &str) -> bool {
     let is_animated_or_modern_fmt = format_name
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
-        .any(|t| matches!(t.as_str(), "gif" | "apng" | "webp_pipe" | "jpegxl_pipe" | "jxl_pipe"));
+        .any(|t| {
+            matches!(
+                t.as_str(),
+                "gif" | "apng" | "webp_pipe" | "webp_anim" | "jpegxl_pipe" | "jpegxl_anim" | "jxl_pipe"
+            )
+        });
 
     if is_animated_or_modern_fmt {
         return false;
@@ -436,7 +489,7 @@ pub fn is_optimizable_image_for_options(
     image_opts: &ImageOptions,
 ) -> bool {
     if is_animated_gif(path, format_name) {
-        return image_opts.codec == ImageCodec::Avif;
+        return matches!(image_opts.codec, ImageCodec::Avif | ImageCodec::Webp);
     }
     if is_already_optimized_image_format(path, format_name) {
         return !image_opts.keep_optimized_formats;
@@ -450,7 +503,7 @@ pub fn is_optimizable_image_for_options(
     let is_unsupported_fmt = format_name
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
-        .any(|t| matches!(t.as_str(), "apng" | "jpegxl_pipe" | "jxl_pipe"));
+        .any(|t| matches!(t.as_str(), "apng" | "jpegxl_pipe" | "jpegxl_anim" | "jxl_pipe"));
     if is_unsupported_fmt {
         return false;
     }
@@ -483,8 +536,18 @@ fn total_audio_kbps_for_probe(probe: &ProbeResult, audio: &AudioOptions) -> u32 
         .streams
         .iter()
         .filter(|s| s.codec_type.eq_ignore_ascii_case("audio"))
-        .map(|s| audio_effective_kbps(audio, s.channels.unwrap_or(2)))
+        .take(if audio.codec == AudioCodec::Mp3 { 1 } else { usize::MAX })
+        .map(|s| audio_effective_kbps(audio, if audio.mono { 1 } else { s.channels.unwrap_or(2) }))
         .sum()
+}
+
+pub(super) fn audio_output_source_duration(info: &MediaInfo, audio: &AudioOptions) -> Option<f64> {
+    let mut tracks = info.streams.iter().filter(|stream| stream.codec_type.eq_ignore_ascii_case("audio"));
+    let first = tracks.next();
+    if audio.codec == AudioCodec::Mp3 && tracks.next().is_some() {
+        return first.and_then(|stream| stream.duration_s).filter(|&seconds| seconds > 0.0);
+    }
+    info.duration_s
 }
 
 fn total_video_audio_kbps_for_probe(
@@ -587,7 +650,19 @@ pub fn basic_video_effective_crf_with_upscale(
             16,
             38,
         ),
-        VideoCodec::Vp9 => (
+        VideoCodec::H264Cpu
+        | VideoCodec::H264Nvenc
+        | VideoCodec::H264Qsv
+        | VideoCodec::H264Amf => (
+            match tier {
+                QualityTier::Low => 20,
+                QualityTier::Medium => 24,
+                QualityTier::High => 28,
+            },
+            16,
+            34,
+        ),
+        VideoCodec::Vp9 | VideoCodec::Vp9Qsv | VideoCodec::Vp9Vaapi => (
             match tier {
                 QualityTier::Low => 32,
                 QualityTier::Medium => 36,
@@ -701,7 +776,11 @@ pub fn adaptive_video_effective_crf_with_upscale(
         | VideoCodec::HevcNvenc
         | VideoCodec::HevcQsv
         | VideoCodec::HevcAmf => (18, 36),
-        VideoCodec::Vp9 => (26, 43),
+        VideoCodec::H264Cpu
+        | VideoCodec::H264Nvenc
+        | VideoCodec::H264Qsv
+        | VideoCodec::H264Amf => (18, 32),
+        VideoCodec::Vp9 | VideoCodec::Vp9Qsv | VideoCodec::Vp9Vaapi => (26, 43),
         VideoCodec::Av1Nvenc | VideoCodec::Av1Qsv | VideoCodec::Av1Amf | VideoCodec::Av1Vaapi => (24, 42),
     };
     target.clamp(min_crf, max_crf) as u8
@@ -727,7 +806,14 @@ fn effective_crf_for_estimate(
             VideoCodec::HevcCpu | VideoCodec::HevcNvenc | VideoCodec::HevcQsv | VideoCodec::HevcAmf,
             VideoRateControl::ConstantQuality(q),
         ) => q.clamp(20, 36) as f64,
-        (VideoCodec::Vp9, VideoRateControl::ConstantQuality(q)) => q.clamp(30, 42) as f64,
+        (
+            VideoCodec::H264Cpu | VideoCodec::H264Nvenc | VideoCodec::H264Qsv | VideoCodec::H264Amf,
+            VideoRateControl::ConstantQuality(q),
+        ) => q.clamp(18, 32) as f64,
+        (
+            VideoCodec::Vp9 | VideoCodec::Vp9Qsv | VideoCodec::Vp9Vaapi,
+            VideoRateControl::ConstantQuality(q),
+        ) => q.clamp(30, 42) as f64,
         (_, VideoRateControl::ConstantQuality(q)) => q.clamp(28, 40) as f64,
         (_, VideoRateControl::VbrKbps(_)) => 40.0,
     }
@@ -796,6 +882,92 @@ fn video_source_bpp_adjustment(probe: &ProbeResult, orig_video_bytes: f64, durat
 
 /// Estimates output byte range for a single probed file under the selected options.
 /// Never predicts above `probe.info.size_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceImageKind {
+    Avif,
+    Heic,
+    Webp,
+    Png,
+    Uncompressed,
+    LossyLegacy,
+}
+
+fn classify_source_image(path: &str, format_name: &str) -> SourceImageKind {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let fmt = format_name.to_ascii_lowercase();
+    match ext.as_str() {
+        "avif" => SourceImageKind::Avif,
+        "heic" | "heif" => SourceImageKind::Heic,
+        "webp" => SourceImageKind::Webp,
+        "png" | "apng" => SourceImageKind::Png,
+        "bmp" | "tif" | "tiff" | "tga" | "ppm" | "pgm" | "pbm" => SourceImageKind::Uncompressed,
+        _ => {
+            if fmt.contains("png") {
+                SourceImageKind::Png
+            } else if fmt.contains("webp") {
+                SourceImageKind::Webp
+            } else if fmt.contains("avif") {
+                SourceImageKind::Avif
+            } else if fmt.contains("bmp") || fmt.contains("tiff") {
+                SourceImageKind::Uncompressed
+            } else {
+                SourceImageKind::LossyLegacy
+            }
+        }
+    }
+}
+
+/// Replaces `-q`/`-m` (WebP lossless) or `-s` (AVIF lossless) during quick sample
+/// estimation so large images don't stall on exhaustive compression effort.
+/// Returns a conservative size multiplier correcting for the faster preset.
+fn apply_fast_lossless_sample_args(
+    codec: ImageCodec,
+    is_lossless: bool,
+    args: &mut [String],
+) -> f64 {
+    if !is_lossless {
+        return 1.0;
+    }
+    match codec {
+        ImageCodec::Webp => {
+            let mut i = 0;
+            while i + 1 < args.len() {
+                if args[i] == "-q" {
+                    args[i + 1] = "25".to_string();
+                    i += 2;
+                } else if args[i] == "-m" {
+                    args[i + 1] = "1".to_string();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            0.95
+        }
+        ImageCodec::Avif => {
+            let mut i = 0;
+            while i + 1 < args.len() {
+                if args[i] == "-s" {
+                    if let Ok(speed) = args[i + 1].parse::<u8>() {
+                        if speed < 6 {
+                            args[i + 1] = "6".to_string();
+                        }
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            0.97
+        }
+        _ => 1.0,
+    }
+}
+
 pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> ItemEstimate {
     let orig = probe.info.size_bytes;
     let size_limit = if opts.allow_larger { u64::MAX } else { orig };
@@ -882,6 +1054,10 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
                     let center = 0.40 * 0.90_f64.powf(crf - 36.0);
                     (center * 0.80, center * 1.25)
                 }
+                VideoCodec::Vp9Qsv | VideoCodec::Vp9Vaapi => {
+                    let center = 0.48 * 0.90_f64.powf(crf - 36.0);
+                    (center * 0.80, center * 1.25)
+                }
                 VideoCodec::Av1Nvenc | VideoCodec::Av1Qsv | VideoCodec::Av1Amf | VideoCodec::Av1Vaapi => {
                     let center = 0.42 * 0.90_f64.powf(crf - 34.0);
                     (center * 0.80, center * 1.25)
@@ -895,6 +1071,14 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
                     // ~10% larger than AV1 GPU at equivalent tier; steeper 0..51 ICQ/QP slope
                     let center = 0.462 * 0.865_f64.powf(crf - 28.0);
                     (center * 0.80, center * 1.25)
+                }
+                VideoCodec::H264Cpu => {
+                    let center = 0.48 * 0.87_f64.powf(crf - 24.0);
+                    (center * 0.80, center * 1.25)
+                }
+                VideoCodec::H264Nvenc | VideoCodec::H264Qsv | VideoCodec::H264Amf => {
+                    let center = 0.56 * 0.87_f64.powf(crf - 24.0);
+                    (center * 0.82, center * 1.25)
                 }
             };
 
@@ -945,7 +1129,8 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
             if !eff_audio.enabled {
                 return passthrough_result;
             }
-            let duration_s = probe.info.duration_s.unwrap_or(0.0);
+            let duration_s = audio_output_source_duration(&probe.info, eff_audio)
+                .or(probe.info.duration_s).unwrap_or(0.0);
             let a_kbps = total_audio_kbps_for_probe(probe, eff_audio);
             if duration_s > 0.0 && a_kbps > 0 {
                 let est = ((a_kbps as f64) * 1000.0 / 8.0) * duration_s * 1.02;
@@ -975,18 +1160,19 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
                 return passthrough_result;
             }
             let is_gif = is_animated_gif(&probe.info.path, &probe.info.format_name);
-            let is_png = Path::new(&probe.info.path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                || probe.info.format_name.contains("png");
+            let source_kind = classify_source_image(&probe.info.path, &probe.info.format_name);
+            let is_png = source_kind == SourceImageKind::Png;
 
-            let (r_min, r_max) = if eff_image.codec == ImageCodec::Avif && eff_image.avif_lossless
-            {
+            let is_lossless_img = matches!(eff_image.codec, ImageCodec::Avif | ImageCodec::Webp)
+                && (eff_image.avif_lossless || eff_image.quality.is_some_and(|v| v >= 100));
+            let (r_min, mut r_max) = if is_lossless_img {
                 if is_png || is_gif {
-                    (0.55, 0.90)
+                    (0.62, 0.90)
+                } else if source_kind == SourceImageKind::Uncompressed {
+                    (0.25, 0.50)
                 } else {
-                    (0.85, 1.00)
+                    // Lossy source -> mathematical lossless almost always expands pixels
+                    (1.55, 2.80)
                 }
             } else if is_gif {
                 let (base_min, base_max) = match eff_image.tier {
@@ -995,7 +1181,8 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
                     QualityTier::High => (0.10, 0.25),
                 };
                 if let Some(q) = eff_image.quality {
-                    let mult = 1.025_f64.powf(q.clamp(40, 95) as f64 - 78.0);
+                    let min_q = if eff_image.codec == ImageCodec::Webp { 1 } else { 40 };
+                    let mult = 1.025_f64.powf(q.clamp(min_q, 95) as f64 - 78.0);
                     (
                         (0.15 * mult).clamp(0.05, 0.90),
                         (0.35 * mult).clamp(0.08, 0.95),
@@ -1003,55 +1190,117 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
                 } else {
                     (base_min, base_max)
                 }
-            } else if let Some(q) = eff_image.quality {
-                let (base_min, base_max) = match (is_png, eff_image.codec) {
-                    (true, ImageCodec::Avif) => (0.02, 0.20),
-                    (true, ImageCodec::Webp) => (0.11, 0.25),
-                    (true, ImageCodec::Jpeg) => (0.02, 0.35),
-                    (true, ImageCodec::Png) => (0.62, 0.85),
-                    (false, ImageCodec::Avif) => (0.36, 0.58),
-                    (false, ImageCodec::Webp) => (0.46, 0.68),
-                    (false, ImageCodec::Jpeg) => (0.10, 0.78),
-                    (false, ImageCodec::Png) => (0.84, 0.97),
+            } else if matches!(source_kind, SourceImageKind::Png | SourceImageKind::Uncompressed) {
+                let scale_raw = if source_kind == SourceImageKind::Uncompressed { 0.48 } else { 1.0 };
+                if let Some(q) = eff_image.quality {
+                    let (base_min, base_max) = match eff_image.codec {
+                        ImageCodec::Avif => (0.02 * scale_raw, 0.20 * scale_raw),
+                        ImageCodec::Webp => (0.11 * scale_raw, 0.25 * scale_raw),
+                        ImageCodec::Jpeg => (0.02 * scale_raw, 0.35 * scale_raw),
+                        ImageCodec::Png => {
+                            if is_png { (0.62, 0.85) } else { (0.30, 0.55) }
+                        }
+                    };
+                    let mult = match eff_image.codec {
+                        ImageCodec::Avif => 1.028_f64.powf(q.clamp(40, 95) as f64 - 78.0),
+                        ImageCodec::Webp => 1.025_f64.powf(q.clamp(1, 99) as f64 - 82.0),
+                        ImageCodec::Jpeg => 1.025_f64.powf(q.clamp(40, 95) as f64 - 85.0),
+                        ImageCodec::Png => (1.0 - (q.clamp(1, 9) as f64 - 8.0) * 0.035).clamp(0.85, 1.25),
+                    };
+                    (
+                        (base_min * mult).clamp(0.015, 0.98),
+                        (base_max * mult).clamp(0.025, 0.99),
+                    )
+                } else {
+                    let (bmin, bmax) = match (eff_image.codec, eff_image.tier) {
+                        (ImageCodec::Avif, QualityTier::Low) => (0.03 * scale_raw, 0.28 * scale_raw),
+                        (ImageCodec::Avif, QualityTier::Medium) => (0.02 * scale_raw, 0.20 * scale_raw),
+                        (ImageCodec::Avif, QualityTier::High) => (0.015 * scale_raw, 0.14 * scale_raw),
+                        (ImageCodec::Webp, QualityTier::Low) => (0.16 * scale_raw, 0.34 * scale_raw),
+                        (ImageCodec::Webp, QualityTier::Medium) => (0.11 * scale_raw, 0.25 * scale_raw),
+                        (ImageCodec::Webp, QualityTier::High) => (0.08 * scale_raw, 0.18 * scale_raw),
+                        (ImageCodec::Jpeg, QualityTier::Low) => (0.03 * scale_raw, 0.45 * scale_raw),
+                        (ImageCodec::Jpeg, QualityTier::Medium) => (0.02 * scale_raw, 0.35 * scale_raw),
+                        (ImageCodec::Jpeg, QualityTier::High) => (0.015 * scale_raw, 0.26 * scale_raw),
+                        (ImageCodec::Png, QualityTier::Low) => if is_png { (0.68, 0.90) } else { (0.34, 0.62) },
+                        (ImageCodec::Png, QualityTier::Medium) => if is_png { (0.62, 0.85) } else { (0.30, 0.55) },
+                        (ImageCodec::Png, QualityTier::High) => if is_png { (0.58, 0.82) } else { (0.26, 0.48) },
+                    };
+                    (bmin.max(0.01), bmax.max(0.02))
+                }
+            } else {
+                // Already lossy source (JPEG, WebP, HEIC, AVIF): factor both codec relative efficiency
+                // and source bits-per-pixel so already compact images don't promise -70%..-80% falsely.
+                let q_eff = match eff_image.quality {
+                    Some(q) => match eff_image.codec {
+                        ImageCodec::Png => q.clamp(1, 9) as f64,
+                        ImageCodec::Webp => q.clamp(1, 99) as f64,
+                        _ => q.clamp(40, 95) as f64,
+                    },
+                    None => match (eff_image.codec, eff_image.tier) {
+                        (ImageCodec::Avif, QualityTier::Low) => 86.0,
+                        (ImageCodec::Avif, QualityTier::Medium) => 78.0,
+                        (ImageCodec::Avif, QualityTier::High) => 68.0,
+                        (ImageCodec::Webp, QualityTier::Low) => 90.0,
+                        (ImageCodec::Webp, QualityTier::Medium) => 82.0,
+                        (ImageCodec::Webp, QualityTier::High) => 74.0,
+                        (ImageCodec::Jpeg, QualityTier::Low) => 92.0,
+                        (ImageCodec::Jpeg, QualityTier::Medium) => 85.0,
+                        (ImageCodec::Jpeg, QualityTier::High) => 75.0,
+                        (ImageCodec::Png, QualityTier::Low) => 6.0,
+                        (ImageCodec::Png, QualityTier::Medium) => 8.0,
+                        (ImageCodec::Png, QualityTier::High) => 9.0,
+                    },
+                };
+                let (base_min, base_max) = match (source_kind, eff_image.codec) {
+                    (SourceImageKind::LossyLegacy, ImageCodec::Avif) => (0.38, 0.58),
+                    (SourceImageKind::LossyLegacy, ImageCodec::Webp) => (0.48, 0.72),
+                    (SourceImageKind::LossyLegacy, ImageCodec::Jpeg) => (0.55, 0.92),
+                    (SourceImageKind::Webp, ImageCodec::Avif) => (0.62, 0.86),
+                    (SourceImageKind::Webp, ImageCodec::Webp) => (0.85, 1.06),
+                    (SourceImageKind::Webp, ImageCodec::Jpeg) => (1.05, 1.35),
+                    (SourceImageKind::Heic, ImageCodec::Avif) => (0.80, 1.02),
+                    (SourceImageKind::Heic, ImageCodec::Webp) => (0.95, 1.25),
+                    (SourceImageKind::Heic, ImageCodec::Jpeg) => (1.15, 1.45),
+                    (SourceImageKind::Avif, ImageCodec::Avif) => (0.92, 1.12),
+                    (SourceImageKind::Avif, ImageCodec::Webp) => (1.05, 1.34),
+                    (SourceImageKind::Avif, ImageCodec::Jpeg) => (1.25, 1.55),
+                    (_, ImageCodec::Png) => (1.40, 2.20),
+                    _ => (0.80, 1.05),
                 };
                 let mult = match eff_image.codec {
-                    ImageCodec::Avif => 1.033_f64.powf(q.clamp(40, 95) as f64 - 78.0),
-                    ImageCodec::Webp => 1.030_f64.powf(q.clamp(40, 95) as f64 - 82.0),
-                    ImageCodec::Jpeg => 1.030_f64.powf(q.clamp(40, 95) as f64 - 85.0),
-                    ImageCodec::Png => (1.0 - (q.clamp(1, 9) as f64 - 8.0) * 0.035).clamp(0.85, 1.25),
+                    ImageCodec::Avif => 1.022_f64.powf(q_eff - 78.0),
+                    ImageCodec::Webp => 1.022_f64.powf(q_eff - 82.0),
+                    ImageCodec::Jpeg => 1.022_f64.powf(q_eff - 85.0),
+                    ImageCodec::Png => (1.0 - (q_eff - 8.0) * 0.035).clamp(0.85, 1.25),
                 };
-                (
-                    (base_min * mult).clamp(0.02, 0.98),
-                    (base_max * mult).clamp(0.03, 0.99),
-                )
-            } else {
-                match (is_png, eff_image.codec, eff_image.tier) {
-                    (true, ImageCodec::Avif, QualityTier::Low) => (0.03, 0.28),
-                    (true, ImageCodec::Avif, QualityTier::Medium) => (0.02, 0.20),
-                    (true, ImageCodec::Avif, QualityTier::High) => (0.015, 0.14),
-                    (true, ImageCodec::Webp, QualityTier::Low) => (0.16, 0.34),
-                    (true, ImageCodec::Webp, QualityTier::Medium) => (0.11, 0.25),
-                    (true, ImageCodec::Webp, QualityTier::High) => (0.08, 0.18),
-                    (true, ImageCodec::Jpeg, QualityTier::Low) => (0.03, 0.45),
-                    (true, ImageCodec::Jpeg, QualityTier::Medium) => (0.02, 0.35),
-                    (true, ImageCodec::Jpeg, QualityTier::High) => (0.015, 0.26),
-                    (true, ImageCodec::Png, QualityTier::Low) => (0.68, 0.90),
-                    (true, ImageCodec::Png, QualityTier::Medium) => (0.62, 0.85),
-                    (true, ImageCodec::Png, QualityTier::High) => (0.58, 0.82),
-                    (false, ImageCodec::Avif, QualityTier::Low) => (0.48, 0.72),
-                    (false, ImageCodec::Avif, QualityTier::Medium) => (0.36, 0.58),
-                    (false, ImageCodec::Avif, QualityTier::High) => (0.26, 0.45),
-                    (false, ImageCodec::Webp, QualityTier::Low) => (0.60, 0.82),
-                    (false, ImageCodec::Webp, QualityTier::Medium) => (0.46, 0.68),
-                    (false, ImageCodec::Webp, QualityTier::High) => (0.35, 0.55),
-                    (false, ImageCodec::Jpeg, QualityTier::Low) => (0.14, 0.90),
-                    (false, ImageCodec::Jpeg, QualityTier::Medium) => (0.10, 0.78),
-                    (false, ImageCodec::Jpeg, QualityTier::High) => (0.07, 0.65),
-                    (false, ImageCodec::Png, QualityTier::Low) => (0.88, 0.99),
-                    (false, ImageCodec::Png, QualityTier::Medium) => (0.84, 0.97),
-                    (false, ImageCodec::Png, QualityTier::High) => (0.80, 0.95),
+                let mut lo = (base_min * mult).clamp(0.12, 3.0);
+                let mut hi = (base_max * mult).clamp(lo.max(0.18), 3.5);
+
+                if eff_image.codec != ImageCodec::Png {
+                    if let Some((w, h)) = probe.info.effective_image_dimensions() {
+                        let pixels = (w as f64) * (h as f64);
+                        if pixels > 0.0 && orig > 0 {
+                            let source_bpp = (orig as f64 * 8.0) / pixels;
+                            let ref_bpp = match eff_image.codec {
+                                ImageCodec::Avif => 0.75,
+                                ImageCodec::Webp => 1.15,
+                                ImageCodec::Jpeg => 1.65,
+                                ImageCodec::Png => 6.0,
+                            };
+                            let target_bpp = ref_bpp * mult;
+                            let bpp_ratio = (target_bpp / source_bpp.max(0.05)).clamp(0.10, 4.0);
+                            lo = lo.max(bpp_ratio * 0.55);
+                            hi = hi.max(bpp_ratio * 0.80).max(lo);
+                        }
+                    }
                 }
+                (lo, hi)
             };
+
+            if r_max < r_min {
+                r_max = r_min;
+            }
 
             let image_scale_mult = probe
                 .info
@@ -1072,14 +1321,38 @@ pub fn estimate_item(probe: &ProbeResult, opts: &MediaCompressionOptions) -> Ite
                 })
                 .unwrap_or(1.0);
 
+            let source_frames = probe.info.streams.iter()
+                .filter(|stream| stream.codec_type == "video" && !stream.attached_pic)
+                .filter_map(|stream| stream.nb_frames)
+                .max().filter(|&count| count > 1);
+            let estimated_frames = source_frames.map(|frames| {
+                let cap = eff_image.animation_fps().zip(probe.info.duration_s.filter(|&sec| sec > 0.0))
+                    .map(|(fps, seconds)| (seconds * f64::from(fps)).ceil().max(2.0) as u64);
+                frames.min(cap.unwrap_or(frames))
+            });
+            let fps_multiplier = source_frames.zip(estimated_frames)
+                .map_or(1.0, |(input, output)| output as f64 / input as f64);
+            // Relative quality and FPS predict frame data. The animation header and
+            // sample tables still consume space, especially in a very short sequence.
+            let container_bytes = |frames: u64| match eff_image.codec {
+                ImageCodec::Avif => 1024.0 + 12.0 * frames as f64,
+                ImageCodec::Webp => 44.0 + 24.0 * frames as f64,
+                _ => 0.0,
+            };
             let (estimated_min, estimated_max) = if opts.allow_larger && eff_image.codec == ImageCodec::Png && !is_png {
                 let pixels = probe.info.effective_image_dimensions().map(|(w, h)| u64::from(w) * u64::from(h));
                 pixels.filter(|&n| n > 0).map_or((orig as f64 * r_min * image_scale_mult, orig as f64 * r_max * image_scale_mult), |n| (n as f64 * 0.5 * image_scale_mult, n as f64 * 3.0 * image_scale_mult))
             } else {
                 (orig as f64 * r_min * image_scale_mult, orig as f64 * r_max * image_scale_mult)
             };
-            let min_bytes = (estimated_min.round().max(1.0) as u64).min(size_limit);
-            let max_bytes = (estimated_max.round().max(1.0) as u64)
+            let estimate_bytes = |bytes: f64| {
+                let reference_header = source_frames.map_or(0.0, container_bytes);
+                let output_header = estimated_frames.map_or(0.0, container_bytes);
+                ((bytes - reference_header).max(0.0) * fps_multiplier + output_header)
+                    .round().max(1.0) as u64
+            };
+            let min_bytes = estimate_bytes(estimated_min).min(size_limit);
+            let max_bytes = estimate_bytes(estimated_max)
                 .min(size_limit)
                 .max(min_bytes);
 
@@ -1261,10 +1534,12 @@ fn inject_fast_video_sample_args(
             let p_val = &sliced[i + 1];
             out.push(tok.clone());
             if current_vcodec == "libsvtav1" {
-                let p_num = p_val.parse::<i32>().unwrap_or(7);
+                let p_num = p_val
+                    .parse::<i32>()
+                    .unwrap_or(crate::media::encoder::SVT_AV1_DEFAULT_PRESET as i32);
                 if p_num < 9 {
                     out.push("9".to_string());
-                    preset_factor = (1.0 - (9 - p_num) as f64 * 0.025).clamp(0.88, 1.0);
+                    preset_factor = (1.0 - (9 - p_num) as f64 * 0.025).clamp(0.86, 1.0);
                 } else {
                     out.push(p_val.clone());
                 }
@@ -1342,14 +1617,14 @@ pub async fn sample_estimate_item_in_dir(
                     scale_target_with_upscale(w, h, eff_image.scale, opts.allow_upscale)
                 });
 
-            if is_anim_webp || is_gif {
+            if is_anim_webp || is_gif || (anim_avif_ord.is_some() && eff_image.transforms_animation()) {
                 let total = if is_anim_webp {
                     inspect_webp_riff(Path::new(&probe.info.path)).map(|(_, _, n, _)| n)
                 } else {
                     probe.info.primary_video_stream().and_then(|s| s.nb_frames)
                 };
-                let plan = super::animation::prepare_async(&probe.info.path, &out_path,
-                    eff_image, target_dims, Some(6), is_sample_cancelled).await;
+                let plan = super::animation::prepare_async(&probe.info, &out_path,
+                    eff_image, target_dims, Some(6), opts.cpu_threads, is_sample_cancelled).await;
                 if let Ok(plan) = plan {
                     for spec in &plan.commands {
                         if !run_sample_sidecar(spec.sidecar, &spec.args, opts.cpu_threads, cancel_rx).await? {
@@ -1357,9 +1632,18 @@ pub async fn sample_estimate_item_in_dir(
                         }
                     }
                     if plan.finish(&out_path).is_ok() {
-                        if let Some(total) = total.or_else(|| (plan.count < 6).then_some(plan.count as u64)) {
+                        let source_ms = plan.source_duration_ms.or_else(|| probe.info.duration_s
+                            .filter(|sec| *sec > 0.0).map(|sec| (sec * 1000.0).round() as u64));
+                        let scale = if plan.count < 6 {
+                            Some((1, 1))
+                        } else if eff_image.animation_fps().is_some() && plan.duration_ms > 0 {
+                            source_ms.map(|ms| (ms.max(plan.duration_ms), plan.duration_ms))
+                        } else {
+                            total.filter(|&total| total >= plan.count as u64).map(|total| (total, plan.count as u64))
+                        };
+                        if let Some((numerator, denominator)) = scale {
                             if let Ok(stat) = std::fs::metadata(&out_path) {
-                                let est = stat.len().saturating_mul(total) / plan.count as u64;
+                                let est = stat.len().saturating_mul(numerator) / denominator;
                                 return Some(ItemEstimate { min_bytes: est.min(size_limit), max_bytes: est.min(size_limit), is_sampled: true, ..base });
                             }
                         }
@@ -1369,7 +1653,7 @@ pub async fn sample_estimate_item_in_dir(
             }
 
             if let Some(ord) = anim_avif_ord {
-                let spec = animated_avif_command(&probe.info, ord, &out_str, eff_image, target_dims);
+                let spec = animated_avif_command(&probe.info, ord, &out_str, eff_image, target_dims, None);
                 let dur = probe.info.duration_s.unwrap_or(0.0);
                 let (args, scale) = if dur > 1.5 {
                     (inject_ffmpeg_slice_args(spec.args, None, Some(1.0), false), dur / 1.0)
@@ -1390,14 +1674,25 @@ pub async fn sample_estimate_item_in_dir(
                     });
                 }
             } else {
+                let effective_denoise = if eff_image.avif_lossless || eff_image.codec == ImageCodec::Png {
+                    ImageDenoiseLevel::Off
+                } else {
+                    eff_image.denoise
+                };
                 let mut tmp_png_opt: Option<std::path::PathBuf> = None;
                 let use_inter_png = needs_intermediate_png_for_image(&probe.info.path, eff_image.codec)
-                    || (eff_image.codec == ImageCodec::Avif && target_dims.is_some());
+                    || (eff_image.codec == ImageCodec::Avif && target_dims.is_some())
+                    || (effective_denoise != ImageDenoiseLevel::Off
+                        && matches!(eff_image.codec, ImageCodec::Avif | ImageCodec::Webp));
                 let effective_in = if use_inter_png {
                     let tmp_png = temp_dir.join(format!("inter_{item_idx}.png"));
                     let tmp_png_str = tmp_png.to_string_lossy().into_owned();
-                    let dec_args =
-                        build_static_image_decode_png_args(&probe.info, &tmp_png_str, target_dims);
+                    let dec_args = build_static_image_decode_png_args_with_denoise(
+                        &probe.info,
+                        &tmp_png_str,
+                        target_dims,
+                        effective_denoise,
+                    );
                     let ok = run_sample_sidecar("ffmpeg", &dec_args, opts.cpu_threads, cancel_rx).await?;
                     if !ok || !tmp_png.is_file() {
                         let _ = std::fs::remove_file(&tmp_png);
@@ -1409,8 +1704,15 @@ pub async fn sample_estimate_item_in_dir(
                     probe.info.path.clone()
                 };
 
+                let is_lossless = matches!(eff_image.codec, ImageCodec::Avif | ImageCodec::Webp)
+                    && (eff_image.avif_lossless || eff_image.quality.is_some_and(|v| v >= 100));
                 let rem_scale = if use_inter_png { None } else { target_dims };
-                let spec = build_image_args_with_scale(&effective_in, &out_str, eff_image, rem_scale);
+                let mut spec = build_image_args_with_scale(&effective_in, &out_str, eff_image, rem_scale);
+                let lossless_sample_mult = apply_fast_lossless_sample_args(
+                    eff_image.codec,
+                    is_lossless,
+                    &mut spec.args,
+                );
                 let ok = run_sample_sidecar(spec.sidecar, &spec.args, opts.cpu_threads, cancel_rx).await;
                 if let Some(tp) = tmp_png_opt {
                     let _ = std::fs::remove_file(tp);
@@ -1419,7 +1721,8 @@ pub async fn sample_estimate_item_in_dir(
                 let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
                 let _ = std::fs::remove_file(&out_path);
                 if ok && bytes > 0 {
-                    let capped = bytes.max(1).min(size_limit);
+                    let adjusted = ((bytes as f64) * lossless_sample_mult).round().max(1.0) as u64;
+                    let capped = adjusted.min(size_limit);
                     return Some(ItemEstimate {
                         min_bytes: capped,
                         max_bytes: capped,
@@ -1435,7 +1738,7 @@ pub async fn sample_estimate_item_in_dir(
             let ext = audio_output_ext(eff_audio.codec);
             let out_path = temp_dir.join(format!("aud_{item_idx}.{ext}"));
             let out_str = out_path.to_string_lossy().into_owned();
-            let dur = probe.info.duration_s.unwrap_or(0.0);
+            let dur = audio_output_source_duration(&probe.info, eff_audio).unwrap_or(0.0);
             let raw_args = build_audio_ffmpeg_args(&probe.info, &out_str, eff_audio, &OpusCoverInput::None);
             let (args, scale) = if dur > 3.5 {
                 let clip_dur = 1.5;
@@ -1680,6 +1983,7 @@ mod tests {
                 audio_bitrate_kbps: None,
             },
             audio: AudioOptions {
+                mono: false,
                 enabled: true,
                 codec: AudioCodec::Opus,
                 tier: QualityTier::Medium,
@@ -1694,7 +1998,10 @@ mod tests {
                 strip_metadata: false,
                 metadata_overrides: Default::default(),
                 quality: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
@@ -1756,6 +2063,8 @@ mod tests {
         assert!(is_optimizable_image("photo.PNG", "png_pipe"));
         assert!(!is_optimizable_image("photo.avif", "mov,mp4,m4a,3gp,3g2,mj2"));
         assert!(!is_optimizable_image("photo.webp", "webp_pipe"));
+        assert!(!is_optimizable_image("anim.webp", "webp_anim"));
+        assert!(!is_optimizable_image("anim.jxl", "jpegxl_anim"));
         assert!(!is_optimizable_image("anim.gif", "gif"));
         assert!(!is_optimizable_image("anim.png", "apng"));
 
@@ -1785,6 +2094,11 @@ mod tests {
         ));
 
         // Image scaling lowers estimated output size
+        assert!(!is_optimizable_image_for_options(
+            "anim.jxl",
+            "jpegxl_anim",
+            &opts.image
+        ));
         let mut png_info = parse_ffprobe_json("photo.png", include_str!("fixtures/png_image.json")).unwrap();
         png_info.streams[0].width = Some(3840);
         png_info.streams[0].height = Some(2160);
@@ -1845,8 +2159,30 @@ mod tests {
     }
 
     #[test]
+    fn h264_estimates_larger_than_hevc_and_av1() {
+        let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json")).unwrap();
+        let probe = ProbeResult {
+            category: classify(&info),
+            info,
+        };
+        let av1_cpu = estimate_item(&probe, &default_opts());
+        let mut hevc_opts = default_opts();
+        hevc_opts.video.codec = VideoCodec::HevcCpu;
+        let hevc_cpu = estimate_item(&probe, &hevc_opts);
+        let mut h264_opts = default_opts();
+        h264_opts.video.codec = VideoCodec::H264Cpu;
+        let h264_cpu = estimate_item(&probe, &h264_opts);
+
+        assert!(h264_cpu.min_bytes > hevc_cpu.min_bytes);
+        assert!(h264_cpu.max_bytes > hevc_cpu.max_bytes);
+        assert!(h264_cpu.min_bytes > av1_cpu.min_bytes);
+        assert!(h264_cpu.max_bytes <= probe.info.size_bytes);
+    }
+
+    #[test]
     fn opus_custom_bitrate_clamped_to_192_and_res_adaptive_crf_scales_properly() {
         let opus_high = AudioOptions {
+            mono: false,
             enabled: true,
             codec: AudioCodec::Opus,
             tier: QualityTier::Medium,
@@ -1887,7 +2223,7 @@ mod tests {
         let mut opts = default_opts();
         assert!(is_optimizable_image_for_options("anim.gif", "gif", &opts.image));
         opts.image.codec = ImageCodec::Webp;
-        assert!(!is_optimizable_image_for_options("anim.gif", "gif", &opts.image));
+        assert!(is_optimizable_image_for_options("anim.gif", "gif", &opts.image));
 
         let mp4 = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json")).unwrap();
         let orig = mp4.size_bytes;
@@ -2040,6 +2376,7 @@ mod tests {
     #[test]
     fn mp3_multichannel_caps_effective_bitrate_at_stereo() {
         let mp3_custom = AudioOptions {
+            mono: false,
             enabled: true,
             codec: AudioCodec::Mp3,
             tier: QualityTier::Medium,
@@ -2050,5 +2387,92 @@ mod tests {
         assert_eq!(audio_effective_kbps(&mp3_custom, 6), 192);
         assert_eq!(audio_effective_kbps(&mp3_custom, 2), 192);
         assert_eq!(audio_effective_kbps(&mp3_custom, 1), 96);
+    }
+
+    #[test]
+    fn fast_lossless_sample_args_speeds_up_webp_and_avif() {
+        let mut webp_args = vec![
+            "-lossless".to_string(),
+            "-q".to_string(),
+            "100".to_string(),
+            "-m".to_string(),
+            "6".to_string(),
+            "in.png".to_string(),
+            "-o".to_string(),
+            "out.webp".to_string(),
+        ];
+        let mult = apply_fast_lossless_sample_args(ImageCodec::Webp, true, &mut webp_args);
+        assert!((mult - 0.95).abs() < 1e-6);
+        assert!(webp_args.windows(2).any(|w| w == ["-q", "25"]));
+        assert!(webp_args.windows(2).any(|w| w == ["-m", "1"]));
+
+        let mut avif_args = vec![
+            "-l".to_string(),
+            "-s".to_string(),
+            "2".to_string(),
+            "in.png".to_string(),
+            "out.avif".to_string(),
+        ];
+        let avif_mult = apply_fast_lossless_sample_args(ImageCodec::Avif, true, &mut avif_args);
+        assert!((avif_mult - 0.97).abs() < 1e-6);
+        assert!(avif_args.windows(2).any(|w| w == ["-s", "6"]));
+    }
+
+    #[test]
+    fn avif_to_webp_q57_estimate_is_not_overly_optimistic() {
+        let mut info = parse_ffprobe_json("forest-path.avif", include_str!("fixtures/png_image.json")).unwrap();
+        info.format_name = "mov,mp4,m4a,3gp,3g2,mj2".to_string();
+        info.size_bytes = 459_000;
+        info.streams[0].width = Some(1920);
+        info.streams[0].height = Some(1280);
+        let probe = ProbeResult {
+            category: Category::Image,
+            info,
+        };
+        let mut opts = default_opts();
+        opts.image.keep_optimized_formats = false;
+        opts.image.codec = ImageCodec::Webp;
+        opts.image.quality = Some(57);
+        let est = estimate_item(&probe, &opts);
+        assert!(est.min_bytes >= 270_000, "expected >= 270000, got {}", est.min_bytes);
+    }
+
+    #[test]
+    fn jpeg_to_webp_lossless_estimates_no_gain() {
+        let mut info = parse_ffprobe_json("photo.jpeg", include_str!("fixtures/png_image.json")).unwrap();
+        info.format_name = "image2".to_string();
+        info.size_bytes = 1_150_000;
+        info.streams[0].width = Some(3420);
+        info.streams[0].height = Some(5130);
+        let probe = ProbeResult {
+            category: Category::Image,
+            info,
+        };
+        let mut opts = default_opts();
+        opts.image.codec = ImageCodec::Webp;
+        opts.image.quality = Some(100);
+        opts.image.avif_lossless = true;
+        let est = estimate_item(&probe, &opts);
+        assert_eq!(est.min_bytes, 1_150_000);
+        assert_eq!(est.max_bytes, 1_150_000);
+    }
+
+    #[test]
+    fn png_to_webp_lossless_still_estimates_savings() {
+        let mut info = parse_ffprobe_json("ui.png", include_str!("fixtures/png_image.json")).unwrap();
+        info.size_bytes = 2_000_000;
+        info.streams[0].width = Some(1920);
+        info.streams[0].height = Some(1080);
+        let probe = ProbeResult {
+            category: Category::Image,
+            info,
+        };
+        let mut opts = default_opts();
+        opts.image.codec = ImageCodec::Webp;
+        opts.image.quality = Some(100);
+        opts.image.avif_lossless = true;
+        let est = estimate_item(&probe, &opts);
+        assert!(est.min_bytes < 2_000_000);
+        assert!(est.max_bytes < 2_000_000);
     }
 }

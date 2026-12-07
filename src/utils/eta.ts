@@ -1,4 +1,4 @@
-import type { Category, VideoCodecFamily } from "../types";
+import type { Category, ImageCodecChoice, VideoCodecFamily } from "../types";
 
 export interface ProgressSample {
   tMs: number;
@@ -11,10 +11,22 @@ export interface VideoWeightContext {
   height?: number | null;
   fps?: number | null;
   codecFamily?: VideoCodecFamily;
+  preset?: number | null;
+}
+
+export interface ImageWeightContext {
+  width?: number | null;
+  height?: number | null;
+  isAnimated?: boolean;
+  frameCount?: number | null;
+  codec?: ImageCodecChoice;
+  speed?: number | null;
+  lossless?: boolean;
 }
 
 export interface EtaTracker {
   initialHeadroom: number;
+  sustainedHeadroom: number;
   samples: ProgressSample[];
   firstSampleMs: number | null;
   firstSamplePercent: number;
@@ -31,12 +43,72 @@ const MIN_DELTA_PCT = 0.6;
 const STALL_RESET_MS = 45_000;
 const MAX_INTER_TICK_COUNTDOWN_SEC = 4;
 
+function videoPresetSpeedFactor(
+  codecFamily: VideoCodecFamily | undefined,
+  usingGpuVideo: boolean,
+  preset: number | null | undefined,
+): number {
+  if (preset == null || !Number.isFinite(preset)) return 1.0;
+  if (usingGpuVideo) {
+    if (preset <= 5) return 1.3;
+    if (preset === 6) return 1.15;
+    if (preset === 7) return 1.0;
+    if (preset === 8) return 0.85;
+    return 0.75;
+  }
+  if (codecFamily === "vp9") {
+    if (preset <= 2) return 2.1;
+    if (preset === 3) return 1.4;
+    return 1.0;
+  }
+  if (codecFamily === "hevc") {
+    if (preset <= 5) return 2.9;
+    if (preset === 6) return 1.85;
+    if (preset === 7) return 1.0;
+    if (preset === 8) return 0.72;
+    return 0.52;
+  }
+  if (codecFamily === "h264") {
+    if (preset <= 5) return 2.7;
+    if (preset === 6) return 1.6;
+    if (preset === 7) return 1.0;
+    if (preset === 8) return 0.72;
+    return 0.52;
+  }
+  // SVT-AV1 4.3 empirical curve relative to preset 6
+  if (preset <= 4) return 1.95;
+  if (preset === 5) return 1.4;
+  if (preset === 6) return 1.0;
+  if (preset === 7) return 0.78;
+  if (preset === 8) return 0.56;
+  return 0.42;
+}
+
+function avifSpeedFactor(speed: number | null | undefined): number {
+  const s = speed == null ? 6 : Math.min(8, Math.max(3, Math.round(speed)));
+  switch (s) {
+    case 3:
+      return 5.5;
+    case 4:
+      return 3.2;
+    case 5:
+      return 1.8;
+    case 6:
+      return 1.0;
+    case 7:
+      return 0.65;
+    default:
+      return 0.45;
+  }
+}
+
 export function estimateMediaItemWeight(
   category: Category,
   sizeBytes: number,
   usingGpuVideo: boolean,
   twoPassVideo = false,
   videoCtx?: VideoWeightContext,
+  imageCtx?: ImageWeightContext,
 ): number {
   if (category === "Video" && videoCtx?.durationS != null && videoCtx.durationS > 0) {
     const rawW = videoCtx.width && videoCtx.width > 0 ? videoCtx.width : 1920;
@@ -44,17 +116,24 @@ export function estimateMediaItemWeight(
     const pixels = Math.max(320 * 240, rawW * rawH);
     const fps = Math.min(120, Math.max(15, videoCtx.fps || 30));
     const codecFactor = usingGpuVideo
-      ? 0.22
-      : videoCtx.codecFamily === "hevc"
-        ? 0.65
-        : videoCtx.codecFamily === "vp9"
-          ? 0.9
-          : 1.0;
+      ? 0.18
+      : videoCtx.codecFamily === "h264"
+        ? 0.35
+        : videoCtx.codecFamily === "hevc"
+          ? 1.4
+          : videoCtx.codecFamily === "vp9"
+            ? 1.15
+            : 1.0;
+    const presetFactor = videoPresetSpeedFactor(videoCtx.codecFamily, usingGpuVideo, videoCtx.preset);
     const passFactor =
       twoPassVideo && !usingGpuVideo
         ? videoCtx.codecFamily === "vp9"
           ? 1.15
-          : 2.1
+          : videoCtx.codecFamily === "av1"
+            ? 1.5
+            : videoCtx.codecFamily === "h264"
+              ? 1.55
+              : 2.0
         : 1.0;
     return Math.max(
       1,
@@ -62,6 +141,7 @@ export function estimateMediaItemWeight(
         Math.pow(pixels / (1920 * 1080), 0.9) *
         Math.pow(fps / 30, 0.5) *
         codecFactor *
+        presetFactor *
         passFactor *
         1_000_000,
     );
@@ -70,10 +150,28 @@ export function estimateMediaItemWeight(
   const bytes = Math.max(sizeBytes, 64 * 1024);
   if (category === "Video") {
     const base = bytes * (usingGpuVideo ? 3.0 : 8.0);
-    return twoPassVideo && !usingGpuVideo ? base * 1.65 : base;
+    return twoPassVideo && !usingGpuVideo ? base * 1.5 : base;
   }
-  if (category === "Image") return bytes * 1.5;
-  if (category === "Audio") return bytes * 0.35;
+  if (category === "Image") {
+    if (imageCtx) {
+      const w = imageCtx.width && imageCtx.width > 0 ? imageCtx.width : 1920;
+      const h = imageCtx.height && imageCtx.height > 0 ? imageCtx.height : 1080;
+      const mpScale = Math.pow(Math.max(0.15, (w * h) / (1920 * 1080)), 0.75);
+      const codec = imageCtx.codec ?? "avif";
+      const baseCost =
+        codec === "avif"
+          ? 550_000 * avifSpeedFactor(imageCtx.speed) * (imageCtx.lossless ? 1.4 : 1.0)
+          : codec === "webp"
+            ? 180_000 * (imageCtx.lossless ? 1.6 : 1.0)
+            : 100_000;
+      const animMult = imageCtx.isAnimated
+        ? Math.min(180, Math.max(4, imageCtx.frameCount || 24)) * 0.35
+        : 1.0;
+      return Math.max(100_000, Math.round(mpScale * baseCost * animMult));
+    }
+    return bytes * 0.45;
+  }
+  if (category === "Audio") return bytes * 0.08;
   return bytes * 0.1;
 }
 
@@ -91,9 +189,10 @@ export function computeWeightedProgress(
   return Math.min(100, Math.max(0, weightedDone / totalWeight));
 }
 
-export function createEtaTracker(initialHeadroom = 0): EtaTracker {
+export function createEtaTracker(initialHeadroom = 0, sustainedHeadroom = 0): EtaTracker {
   return {
     initialHeadroom,
+    sustainedHeadroom,
     samples: [],
     firstSampleMs: null,
     firstSamplePercent: 0,
@@ -218,9 +317,10 @@ export function computeEtaSeconds(tracker: EtaTracker, nowMs: number): number | 
 
   const sinceAdvanceSec = sinceAdvanceMs / 1000;
   const earlyProgress = Math.max(0, 1 - tracker.lastPercent / 25);
+  const sustainedReserve = Math.min(1, Math.max(0, (90 - tracker.lastPercent) / 25));
   const rawRemaining =
     ((100 - tracker.lastPercent) / tracker.smoothedRatePctPerSec) *
-    (1 + tracker.initialHeadroom * earlyProgress);
+    (1 + tracker.initialHeadroom * earlyProgress + tracker.sustainedHeadroom * sustainedReserve);
   let est = Math.max(
     1,
     Math.round(rawRemaining - Math.min(sinceAdvanceSec, MAX_INTER_TICK_COUNTDOWN_SEC)),

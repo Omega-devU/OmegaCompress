@@ -1,6 +1,7 @@
 import {
   analyzeVideoBatchHomogeneity,
   mediaAction,
+  supportsAnimatedImageControls,
 } from "./utils/media";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
@@ -35,6 +36,7 @@ export interface CollectedInput {
   size_bytes: number;
   modified_at_ms?: number | null;
   archive_sample_ratio?: number | null;
+  known_document: boolean;
 }
 
 export interface SkippedInput {
@@ -52,7 +54,13 @@ export type BackendVideoCodec =
   | "hevc_nvenc"
   | "hevc_qsv"
   | "hevc_amf"
-  | "vp9";
+  | "h264_cpu"
+  | "h264_nvenc"
+  | "h264_qsv"
+  | "h264_amf"
+  | "vp9"
+  | "vp9_qsv"
+  | "vp9_vaapi";
 
 interface BackendMetadataOverrides {
   title: string | null;
@@ -95,6 +103,7 @@ interface BackendMediaCompressionOptions {
     enabled: boolean;
     codec: "opus" | "mp3";
     tier: "low" | "medium" | "high";
+    mono: boolean;
     bitrate_kbps: number | null;
     strip_metadata: boolean;
     metadata_overrides: BackendMetadataOverrides;
@@ -105,6 +114,9 @@ interface BackendMediaCompressionOptions {
     tier: "low" | "medium" | "high";
     scale: NonNullable<MediaConfig["image"]["scaleMode"]>;
     quality: number | null;
+    speed: number | null;
+    denoise: "off" | "light" | "moderate";
+    animation: { max_fps: number | null; deflicker: boolean };
     avif_lossless: boolean;
     png_color_bits: number | null;
     keep_optimized_formats: boolean;
@@ -138,18 +150,29 @@ export function matchingGpuEncoders(
   gpuEncoders: string[],
   family: MediaConfig["video"]["codecFamily"],
 ): string[] {
-  if (family === "vp9") return [];
-  const prefix = family === "hevc" ? "hevc_" : "av1_";
+  const prefix =
+    family === "hevc"
+      ? "hevc_"
+      : family === "h264"
+        ? "h264_"
+        : family === "vp9"
+          ? "vp9_"
+          : "av1_";
   return gpuEncoders.filter((e) => e.startsWith(prefix));
 }
 
 export function friendlyGpuName(encoder: string): string {
   if (encoder.startsWith("hevc_qsv")) return "Intel Quick Sync H.265";
+  if (encoder.startsWith("h264_qsv")) return "Intel Quick Sync H.264";
   if (encoder.startsWith("av1_qsv")) return "Intel Quick Sync AV1";
+  if (encoder.startsWith("vp9_qsv")) return "Intel Quick Sync VP9";
   if (encoder.startsWith("hevc_nvenc")) return "NVIDIA NVENC H.265";
+  if (encoder.startsWith("h264_nvenc")) return "NVIDIA NVENC H.264";
   if (encoder.startsWith("av1_nvenc")) return "NVIDIA NVENC AV1";
   if (encoder.startsWith("hevc_amf")) return "AMD AMF H.265";
+  if (encoder.startsWith("h264_amf")) return "AMD AMF H.264";
   if (encoder === "av1_vaapi") return "VA-API AV1";
+  if (encoder === "vp9_vaapi") return "VA-API VP9";
   if (encoder.startsWith("av1_amf")) return "AMD AMF AV1";
   return encoder;
 }
@@ -159,7 +182,6 @@ function resolveVideoCodec(
   gpuEncoders: string[],
 ): BackendVideoCodec {
   const family = video.codecFamily;
-  if (family === "vp9") return "vp9";
 
   const matching = matchingGpuEncoders(gpuEncoders, family);
   if (video.preferGpu && matching.length > 0) {
@@ -174,13 +196,24 @@ function resolveVideoCodec(
       chosen === "av1_vaapi" ||
       chosen === "hevc_nvenc" ||
       chosen === "hevc_qsv" ||
-      chosen === "hevc_amf"
+      chosen === "hevc_amf" ||
+      chosen === "h264_nvenc" ||
+      chosen === "h264_qsv" ||
+      chosen === "h264_amf" ||
+      chosen === "vp9_qsv" ||
+      chosen === "vp9_vaapi"
     ) {
       return chosen;
     }
   }
 
-  return family === "hevc" ? "hevc_cpu" : "av1_cpu";
+  return family === "hevc"
+    ? "hevc_cpu"
+    : family === "h264"
+      ? "h264_cpu"
+      : family === "vp9"
+        ? "vp9"
+        : "av1_cpu";
 }
 
 function mapMetadataOverrides(
@@ -211,13 +244,15 @@ function buildBackendVideoOptions(
 ): BackendMediaCompressionOptions["video"] {
   const videoCodec = resolveVideoCodec(video, gpuEncoders);
   const clampedCq =
-    videoCodec === "vp9"
+    videoCodec === "vp9" || videoCodec.startsWith("vp9_")
       ? Math.min(42, Math.max(30, video.crfValue))
       : videoCodec === "av1_cpu"
         ? Math.min(48, Math.max(28, video.crfValue))
         : videoCodec.startsWith("hevc_")
           ? Math.min(36, Math.max(20, video.crfValue))
-          : Math.min(40, Math.max(28, video.crfValue));
+          : videoCodec.startsWith("h264_")
+            ? Math.min(32, Math.max(18, video.crfValue))
+            : Math.min(40, Math.max(28, video.crfValue));
 
   const rateControl: BackendMediaCompressionOptions["video"]["rate_control"] =
     mode === "basic"
@@ -232,12 +267,18 @@ function buildBackendVideoOptions(
     mode === "advanced"
       ? videoCodec === "vp9"
         ? Math.min(4, Math.max(2, video.preset))
-        : Math.min(9, Math.max(5, video.preset))
+        : videoCodec === "av1_cpu"
+          ? Math.min(9, Math.max(4, video.preset))
+          : videoCodec.endsWith("_amf")
+            ? Math.min(8, Math.max(5, video.preset))
+            : Math.min(9, Math.max(5, video.preset))
       : null;
 
   const rawContainer = mode === "advanced" ? (video.outputContainer ?? "auto") : "auto";
   const resolvedContainer =
-    rawContainer === "webm" && video.codecFamily === "hevc" ? "mkv" : rawContainer;
+    rawContainer === "webm" && (video.codecFamily === "hevc" || video.codecFamily === "h264")
+      ? "mkv"
+      : rawContainer;
   const rawAudioCodec =
     mode === "advanced"
       ? (video.audioCodec ?? "auto")
@@ -283,6 +324,7 @@ function buildBackendAudioOptions(
     enabled: audio.enabled,
     codec: resolvedAudioCodec,
     tier: audio.tier,
+    mono: audio.mono === true,
     bitrate_kbps:
       mode === "advanced" ? Math.min(maxKbps, Math.max(32, audio.bitrateKbps)) : null,
     strip_metadata: audio.stripMetadata,
@@ -295,6 +337,21 @@ function buildBackendImageOptions(
   image: MediaConfig["image"],
 ): BackendMediaCompressionOptions["image"] {
   const resolvedImageCodec = image.codec ?? (image.useLegacyWebp ? "webp" : "avif");
+  const isLossless =
+    resolvedImageCodec === "png" ||
+    ((resolvedImageCodec === "avif" || resolvedImageCodec === "webp") &&
+      (Boolean(image.avifLossless) || image.quality >= 100));
+  const rawSpeed = image.speed ?? 6;
+  const speed =
+    mode === "advanced"
+      ? resolvedImageCodec === "avif"
+        ? Math.min(8, Math.max(3, Math.round(rawSpeed)))
+        : resolvedImageCodec === "webp"
+          ? Math.min(6, Math.max(2, Math.round(rawSpeed)))
+          : null
+      : null;
+  const supportsAnimation = resolvedImageCodec === "avif" || resolvedImageCodec === "webp";
+  const animationFps = supportsAnimation ? image.maxAnimationFps : null;
 
   return {
     enabled: image.enabled,
@@ -302,8 +359,16 @@ function buildBackendImageOptions(
     tier: image.tier,
     scale: image.scaleMode ?? "Original",
     quality: mode === "advanced" ? image.quality : null,
+    speed,
+    denoise: mode === "advanced" && !isLossless ? (image.denoise ?? "off") : "off",
+    animation: {
+      max_fps: animationFps != null && Number.isInteger(animationFps) && animationFps >= 1 && animationFps <= 60
+        ? animationFps : null,
+      deflicker: supportsAnimation && !(mode === "advanced" && isLossless) && image.animationDeflicker === true,
+    },
     avif_lossless:
-      mode === "advanced" && resolvedImageCodec === "avif"
+      mode === "advanced" &&
+      (resolvedImageCodec === "avif" || resolvedImageCodec === "webp")
         ? Boolean(image.avifLossless) || image.quality >= 100
         : false,
     png_color_bits: resolvedImageCodec === "png" ? image.pngColorBits ?? null : null,
@@ -428,11 +493,15 @@ export function prepareMediaEstimate(
     const action = mediaAction(item, config);
     const category = item.probe.category;
     const section = category === "Video" ? "video" : category === "Audio" ? "audio" : "image";
+    const effectiveOptions = options.file_overrides?.[item.path]?.[section] ?? options[section];
+    const estimateOptions = section === "image" && !supportsAnimatedImageControls(item)
+      ? { ...effectiveOptions, animation: undefined }
+      : effectiveOptions;
     const settingsKey = action === "convert" ? JSON.stringify([
       options.allow_larger,
       section !== "audio" && options.allow_upscale,
       options.cpu_threads,
-      options.file_overrides?.[item.path]?.[section] ?? options[section],
+      estimateOptions,
     ]) : null;
     return [item.path, { item, action, settingsKey }] as const;
   }));
@@ -564,6 +633,16 @@ export async function sampleEstimateSingle(
 }
 
 const thumbnailPromiseCache = new Map<string, Promise<string | null>>();
+const thumbnailValueCache = new Map<string, string | null>();
+
+export function getCachedMediaThumbnail(
+  path: string,
+  category: Category,
+): string | null | undefined {
+  if (category === "Other") return null;
+  const key = `${category}:${path}`;
+  return thumbnailValueCache.has(key) ? thumbnailValueCache.get(key) : undefined;
+}
 
 export function getMediaThumbnail(
   path: string,
@@ -573,7 +652,15 @@ export function getMediaThumbnail(
   const key = `${category}:${path}`;
   const existing = thumbnailPromiseCache.get(key);
   if (existing) return existing;
-  const p = invoke<string | null>("get_media_thumbnail", { path, category }).catch(() => null);
+  const p = invoke<string | null>("get_media_thumbnail", { path, category })
+    .then((val) => {
+      thumbnailValueCache.set(key, val);
+      return val;
+    })
+    .catch(() => {
+      thumbnailValueCache.set(key, null);
+      return null;
+    });
   thumbnailPromiseCache.set(key, p);
   return p;
 }
@@ -657,7 +744,16 @@ function formatOptimizedNotice(notice: string | null, lang: "pt" | "en"): string
       ? "Audio downmixed to stereo (MP3 supports at most 2 channels)"
       : "Áudio convertido para estéreo (MP3 suporta no máximo 2 canais)";
   }
+  if (notice === "mp3_first_track_only") {
+    return lang === "en" ? "MP3 includes only the first audio track" : "O MP3 contém apenas a primeira faixa de áudio";
+  }
   return notice;
+}
+
+export const MAX_ARCHIVE_VOLUME_MIB = 1_048_576;
+
+export function validArchiveVolumeSize(size: number) {
+  return Number.isInteger(size) && size >= 1 && size <= MAX_ARCHIVE_VOLUME_MIB;
 }
 
 function buildBackendPackOptions(packConfig: ArchivePackConfig, systemThreads: number) {
@@ -680,6 +776,9 @@ function buildBackendPackOptions(packConfig: ArchivePackConfig, systemThreads: n
         : null,
     archive_name: packConfig.archiveName.trim() || "OmegaPack",
     threads: resolvedThreads,
+    volume_size_bytes: packConfig.mode === "advanced" && packConfig.volumeSizeMiB != null
+      ? packConfig.volumeSizeMiB * 1024 ** 2
+      : null,
   };
 }
 
@@ -778,9 +877,9 @@ export function permanentlyDeleteRecoverableOriginals(
 
 export function previewArchiveName(
   name: string, format: ArchiveFormat, single: boolean, innerExtension: string | null,
-  targetDirectory: string | null,
+  targetDirectory: string | null, volumes: boolean,
 ): Promise<string> {
-  return invoke("preview_archive_name", { name, format, single, innerExtension, targetDirectory });
+  return invoke("preview_archive_name", { name, format, single, innerExtension, targetDirectory, volumes });
 }
 
 export function verifyOutputMetadata(path: string, overrides: Record<string, string>): Promise<boolean> {

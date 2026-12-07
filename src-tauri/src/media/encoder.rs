@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::media::estimate::{
     adaptive_video_effective_crf_with_upscale, audio_effective_kbps,
     basic_video_effective_crf_with_upscale, effective_video_audio_spec, AudioCodec, AudioOptions,
-    ImageCodec, ImageOptions, MetadataOverrides, OutputContainerOverride, QualityTier,
-    VideoAudioCodec, VideoCodec, VideoOptions, VideoRateControl,
+    ImageCodec, ImageDenoiseLevel, ImageOptions, MetadataOverrides, OutputContainerOverride,
+    QualityTier, VideoAudioCodec, VideoCodec, VideoOptions, VideoRateControl,
 };
 use crate::media::probe::{
     has_bitmap_subs_or_attachments, is_interlaced, output_container, scale_target_with_upscale,
@@ -33,6 +33,29 @@ pub enum OpusCoverInput {
     None,
     InlineBase64(String),
     FfmetadataFile(String),
+}
+
+pub(crate) const SVT_AV1_MIN_PRESET: u8 = 4;
+pub(crate) const SVT_AV1_SD_HD_DEFAULT_PRESET: u8 = 5;
+pub(crate) const SVT_AV1_DEFAULT_PRESET: u8 = 6;
+
+/// Chooses the adaptive SVT-AV1 default preset when the user didn't force one:
+/// `5` for `<= 720p` (`long_side < 1760`, fast & sharper on text/details) and `6` for `>= 1080p`.
+pub(crate) fn svt_av1_default_preset_for_output(
+    info: &MediaInfo,
+    scale: crate::media::probe::ScaleMode,
+    allow_upscale: bool,
+) -> u8 {
+    let Some((w, h)) = info.primary_video_stream().and_then(|s| Some((s.width?, s.height?))) else {
+        return SVT_AV1_DEFAULT_PRESET;
+    };
+    let (ow, oh) = scale_target_with_upscale(w, h, scale, allow_upscale).unwrap_or((w, h));
+    let long = ow.max(oh);
+    if long > 0 && long < 1760 {
+        SVT_AV1_SD_HD_DEFAULT_PRESET
+    } else {
+        SVT_AV1_DEFAULT_PRESET
+    }
 }
 
 pub fn video_output_container(info: &MediaInfo) -> (OutputContainer, bool) {
@@ -67,7 +90,7 @@ pub fn resolve_video_output_container_for_codec(
 ) -> (OutputContainer, bool) {
     let (container, switched) = resolve_video_output_container(info, override_mode);
     if override_mode == OutputContainerOverride::Auto
-        && codec == VideoCodec::Vp9
+        && matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp9Qsv | VideoCodec::Vp9Vaapi)
         && container == OutputContainer::Mp4
     {
         if has_bitmap_subs_or_attachments(info) {
@@ -126,7 +149,7 @@ pub fn supports_cpu_two_pass_vbr(codec: VideoCodec, rate_control: VideoRateContr
     matches!(rate_control, VideoRateControl::VbrKbps(_))
         && matches!(
             codec,
-            VideoCodec::Av1Cpu | VideoCodec::HevcCpu | VideoCodec::Vp9
+            VideoCodec::Av1Cpu | VideoCodec::HevcCpu | VideoCodec::H264Cpu | VideoCodec::Vp9
         )
 }
 
@@ -168,6 +191,44 @@ fn hevc_ref_quality(
     }
 }
 
+fn h264_ref_quality(
+    codec: VideoCodec,
+    rate_control: VideoRateControl,
+    info: &MediaInfo,
+    scale: crate::media::probe::ScaleMode,
+    allow_upscale: bool,
+) -> u8 {
+    match rate_control {
+        VideoRateControl::Basic(tier) => {
+            basic_video_effective_crf_with_upscale(codec, tier, info, scale, allow_upscale)
+        }
+        VideoRateControl::Adaptive(effort) => {
+            adaptive_video_effective_crf_with_upscale(codec, effort, info, scale, allow_upscale)
+        }
+        VideoRateControl::ConstantQuality(n) => n.clamp(18, 32),
+        VideoRateControl::VbrKbps(_) => 24,
+    }
+}
+
+fn vp9_ref_quality(
+    codec: VideoCodec,
+    rate_control: VideoRateControl,
+    info: &MediaInfo,
+    scale: crate::media::probe::ScaleMode,
+    allow_upscale: bool,
+) -> u8 {
+    match rate_control {
+        VideoRateControl::Basic(tier) => {
+            basic_video_effective_crf_with_upscale(codec, tier, info, scale, allow_upscale)
+        }
+        VideoRateControl::Adaptive(effort) => {
+            adaptive_video_effective_crf_with_upscale(codec, effort, info, scale, allow_upscale)
+        }
+        VideoRateControl::ConstantQuality(n) => n.clamp(30, 42),
+        VideoRateControl::VbrKbps(_) => 36,
+    }
+}
+
 fn push_vbv_cap(args: &mut Vec<String>, ref_kbps: Option<u32>) {
     if let Some(rk) = ref_kbps {
         let maxrate = ((rk as f64) * 1.6).round().max(1.0) as u32;
@@ -183,8 +244,9 @@ fn push_vbv_cap(args: &mut Vec<String>, ref_kbps: Option<u32>) {
 
 fn qsv_preset(preset: Option<u8>) -> &'static str {
     match preset {
-        Some(5) => "slow",
-        Some(6 | 7) | None => "medium",
+        Some(n) if n <= 5 => "slower",
+        Some(6) => "slow",
+        Some(7) | None => "medium",
         Some(8) => "fast",
         Some(_) => "veryfast",
     }
@@ -192,7 +254,7 @@ fn qsv_preset(preset: Option<u8>) -> &'static str {
 
 fn nvenc_preset(preset: Option<u8>) -> &'static str {
     match preset {
-        Some(5) => "p7",
+        Some(n) if n <= 5 => "p7",
         Some(6) => "p6",
         Some(7) | None => "p5",
         Some(8) => "p4",
@@ -202,7 +264,8 @@ fn nvenc_preset(preset: Option<u8>) -> &'static str {
 
 fn amf_preset(preset: Option<u8>) -> &'static str {
     match preset {
-        Some(5 | 6) => "quality",
+        Some(n) if n <= 5 => "high_quality",
+        Some(6) => "quality",
         Some(7) | None => "balanced",
         Some(_) => "speed",
     }
@@ -293,7 +356,7 @@ pub fn build_video_ffmpeg_args_with_pass_and_upscale(
         "-nostdin".to_string(),
         "-y".to_string(),
     ];
-    if video_opts.codec == VideoCodec::Av1Vaapi {
+    if matches!(video_opts.codec, VideoCodec::Av1Vaapi | VideoCodec::Vp9Vaapi) {
         args.extend(super::gpu::vaapi_device_args(None));
     }
     args.extend([
@@ -387,14 +450,22 @@ pub fn build_video_ffmpeg_args_with_pass_and_upscale(
         .primary_video_stream()
         .and_then(|s| s.pix_fmt.as_deref())
         .is_some_and(|pf| pf.contains("10"));
-    let amf_codec = matches!(video_opts.codec, VideoCodec::Av1Amf | VideoCodec::HevcAmf);
-    let gpu_pix_fmt = if prefer_10bit_gpu && source_is_10bit && !amf_codec {
+    let amf_codec = matches!(
+        video_opts.codec,
+        VideoCodec::Av1Amf | VideoCodec::HevcAmf | VideoCodec::H264Amf
+    );
+    let is_h264_gpu = matches!(
+        video_opts.codec,
+        VideoCodec::H264Nvenc | VideoCodec::H264Qsv | VideoCodec::H264Amf
+    );
+    let is_vaapi_vp9 = video_opts.codec == VideoCodec::Vp9Vaapi;
+    let gpu_pix_fmt = if !is_h264_gpu && !is_vaapi_vp9 && prefer_10bit_gpu && source_is_10bit && !amf_codec {
         "p010le"
     } else {
         "nv12"
     };
 
-    if video_opts.codec == VideoCodec::Av1Vaapi {
+    if matches!(video_opts.codec, VideoCodec::Av1Vaapi | VideoCodec::Vp9Vaapi) {
         vf_chain.extend([format!("format={gpu_pix_fmt}"), "hwupload".to_string()]);
     }
     if !vf_chain.is_empty() {
@@ -406,7 +477,12 @@ pub fn build_video_ffmpeg_args_with_pass_and_upscale(
 
     match video_opts.codec {
         VideoCodec::Av1Cpu => {
-            let preset = video_opts.preset.unwrap_or(7).clamp(5, 9);
+            let default_preset =
+                svt_av1_default_preset_for_output(info, video_opts.scale, allow_upscale);
+            let preset = video_opts
+                .preset
+                .unwrap_or(default_preset)
+                .clamp(SVT_AV1_MIN_PRESET, 9);
             args.extend([
                 "-c:v".to_string(),
                 "libsvtav1".to_string(),
@@ -577,6 +653,54 @@ pub fn build_video_ffmpeg_args_with_pass_and_upscale(
                 }
             }
         }
+        VideoCodec::Vp9Qsv => {
+            args.extend([
+                "-c:v".to_string(),
+                "vp9_qsv".to_string(),
+                "-preset".to_string(),
+                qsv_preset(video_opts.preset).to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend(["-b:v".to_string(), format!("{}k", kbps.max(1))]);
+                }
+                _ => {
+                    let gq = vp9_ref_quality(
+                        video_opts.codec,
+                        video_opts.rate_control,
+                        info,
+                        video_opts.scale,
+                        allow_upscale,
+                    );
+                    args.extend(["-global_quality:v".to_string(), gq.to_string()]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), "nv12".to_string()]);
+            if matches!(video_opts.rate_control, VideoRateControl::VbrKbps(_)) {
+                push_vbv_cap(&mut args, ref_kbps);
+            }
+        }
+        VideoCodec::Vp9Vaapi => {
+            args.extend(["-c:v".into(), "vp9_vaapi".into()]);
+            if let VideoRateControl::VbrKbps(kbps) = video_opts.rate_control {
+                args.extend(["-b:v".into(), format!("{}k", kbps.max(1))]);
+                push_vbv_cap(&mut args, ref_kbps);
+            } else {
+                let qp = vp9_ref_quality(
+                    video_opts.codec,
+                    video_opts.rate_control,
+                    info,
+                    video_opts.scale,
+                    allow_upscale,
+                );
+                args.extend([
+                    "-rc_mode".into(),
+                    "CQP".into(),
+                    "-global_quality".into(),
+                    qp.to_string(),
+                ]);
+            }
+        }
         VideoCodec::Av1Vaapi => {
             args.extend(["-c:v".into(), "av1_vaapi".into()]);
             if let VideoRateControl::VbrKbps(kbps) = video_opts.rate_control {
@@ -707,8 +831,9 @@ pub fn build_video_ffmpeg_args_with_pass_and_upscale(
             let preset_str = match video_opts.rate_control {
                 VideoRateControl::Basic(_) => "medium",
                 _ => match video_opts.preset.unwrap_or(7) {
-                    5 => "slow",
-                    6 | 7 => "medium",
+                    n if n <= 5 => "slower",
+                    6 => "slow",
+                    7 => "medium",
                     8 => "fast",
                     _ => "faster",
                 },
@@ -854,6 +979,151 @@ pub fn build_video_ffmpeg_args_with_pass_and_upscale(
                 }
             }
             args.extend(["-pix_fmt".to_string(), gpu_pix_fmt.to_string()]);
+            push_vbv_cap(&mut args, ref_kbps);
+        }
+        VideoCodec::H264Cpu => {
+            let preset_str = match video_opts.rate_control {
+                VideoRateControl::Basic(_) => "medium",
+                _ => match video_opts.preset.unwrap_or(7) {
+                    n if n <= 5 => "slower",
+                    6 => "slow",
+                    7 => "medium",
+                    8 => "fast",
+                    _ => "faster",
+                },
+            };
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                preset_str.to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend(["-b:v".to_string(), format!("{}k", kbps.max(1))]);
+                    if two_pass != TwoPassMode::None {
+                        let pass_num = if two_pass == TwoPassMode::Pass1 { "1" } else { "2" };
+                        args.extend(["-pass".to_string(), pass_num.to_string()]);
+                        if let Some(prefix) = passlog_prefix {
+                            args.extend(["-passlogfile".to_string(), prefix.to_string()]);
+                        }
+                    }
+                }
+                _ => {
+                    let crf = h264_ref_quality(
+                        video_opts.codec,
+                        video_opts.rate_control,
+                        info,
+                        video_opts.scale,
+                        allow_upscale,
+                    );
+                    args.extend(["-crf".to_string(), crf.to_string()]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+            push_vbv_cap(&mut args, ref_kbps);
+        }
+        VideoCodec::H264Qsv => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_qsv".to_string(),
+                "-preset".to_string(),
+                qsv_preset(video_opts.preset).to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend(["-b:v".to_string(), format!("{}k", kbps.max(1))]);
+                }
+                _ => {
+                    let gq = h264_ref_quality(
+                        video_opts.codec,
+                        video_opts.rate_control,
+                        info,
+                        video_opts.scale,
+                        allow_upscale,
+                    );
+                    args.extend(["-global_quality:v".to_string(), gq.to_string()]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), "nv12".to_string()]);
+            if matches!(video_opts.rate_control, VideoRateControl::VbrKbps(_)) {
+                push_vbv_cap(&mut args, ref_kbps);
+            }
+        }
+        VideoCodec::H264Nvenc => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_nvenc".to_string(),
+                "-preset".to_string(),
+                nvenc_preset(video_opts.preset).to_string(),
+                "-tune".to_string(),
+                "hq".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    if video_opts.multipass {
+                        args.extend(["-multipass".to_string(), "fullres".to_string()]);
+                    }
+                    args.extend(["-b:v".to_string(), format!("{}k", kbps.max(1))]);
+                }
+                _ => {
+                    let cq = h264_ref_quality(
+                        video_opts.codec,
+                        video_opts.rate_control,
+                        info,
+                        video_opts.scale,
+                        allow_upscale,
+                    );
+                    args.extend([
+                        "-cq".to_string(),
+                        cq.to_string(),
+                        "-b:v".to_string(),
+                        "0".to_string(),
+                    ]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), "nv12".to_string()]);
+            push_vbv_cap(&mut args, ref_kbps);
+        }
+        VideoCodec::H264Amf => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_amf".to_string(),
+                "-quality".to_string(),
+                amf_preset(video_opts.preset).to_string(),
+            ]);
+            match video_opts.rate_control {
+                VideoRateControl::VbrKbps(kbps) => {
+                    args.extend([
+                        "-rc".to_string(),
+                        "vbr_peak".to_string(),
+                        "-b:v".to_string(),
+                        format!("{}k", kbps.max(1)),
+                    ]);
+                }
+                _ => {
+                    let qp = h264_ref_quality(
+                        video_opts.codec,
+                        video_opts.rate_control,
+                        info,
+                        video_opts.scale,
+                        allow_upscale,
+                    );
+                    args.extend([
+                        "-rc".to_string(),
+                        "cqp".to_string(),
+                        "-qp_i".to_string(),
+                        qp.to_string(),
+                        "-qp_p".to_string(),
+                        qp.to_string(),
+                    ]);
+                }
+            }
+            args.extend(["-pix_fmt".to_string(), "nv12".to_string()]);
             push_vbv_cap(&mut args, ref_kbps);
         }
     }
@@ -1034,7 +1304,7 @@ pub fn build_audio_ffmpeg_args(
         .find(|s| s.codec_type.eq_ignore_ascii_case("audio"));
     let channels = first_audio.and_then(|s| s.channels).unwrap_or(2);
     let layout = first_audio.and_then(|s| s.channel_layout.as_deref());
-    let kbps = audio_effective_kbps(audio_opts, channels);
+    let kbps = audio_effective_kbps(audio_opts, if audio_opts.mono { 1 } else { channels });
     let has_cover = info.streams.iter().any(|s| s.attached_pic);
 
     match audio_opts.codec {
@@ -1065,7 +1335,7 @@ pub fn build_audio_ffmpeg_args(
                     }
                 }
             }
-            if is_51_side(layout) {
+            if !audio_opts.mono && is_51_side(layout) {
                 args.extend(["-af".to_string(), "aformat=channel_layouts=5.1".to_string()]);
             }
             args.extend([
@@ -1078,7 +1348,7 @@ pub fn build_audio_ffmpeg_args(
             ]);
         }
         AudioCodec::Mp3 => {
-            args.extend(["-map".to_string(), "0:a".to_string()]);
+            args.extend(["-map".to_string(), "0:a:0".to_string()]);
             if audio_opts.strip_metadata {
                 args.extend([
                     "-map_metadata".to_string(),
@@ -1110,6 +1380,10 @@ pub fn build_audio_ffmpeg_args(
         }
     }
 
+    if audio_opts.mono {
+        args.extend(["-ac".to_string(), "1".to_string()]);
+    }
+
     append_metadata_overrides(&mut args, &audio_opts.metadata_overrides);
 
     args.extend([
@@ -1132,6 +1406,22 @@ pub fn build_image_args(
 }
 
 /// Builds the sidecar command (`avifenc`, `cwebp`, or `ffmpeg`) for image compression with optional target dimensions.
+pub fn static_image_denoise_filter(denoise: ImageDenoiseLevel) -> Option<&'static str> {
+    match denoise {
+        ImageDenoiseLevel::Off => None,
+        ImageDenoiseLevel::Light => Some("bilateral=sigmaS=1.8:sigmaR=0.04:planes=7"),
+        ImageDenoiseLevel::Moderate => Some("bilateral=sigmaS=3.2:sigmaR=0.07:planes=7"),
+    }
+}
+
+pub fn animated_image_denoise_filter(denoise: ImageDenoiseLevel) -> Option<&'static str> {
+    match denoise {
+        ImageDenoiseLevel::Off => None,
+        ImageDenoiseLevel::Light => Some("hqdn3d=1.2:1.0:2.0:1.5"),
+        ImageDenoiseLevel::Moderate => Some("hqdn3d=2.5:2.0:4.0:3.0"),
+    }
+}
+
 fn png_filter(dims: Option<(u32, u32)>, color_bits: Option<u8>) -> Option<String> {
     let mut filters = Vec::new();
     if let Some((width, height)) = dims {
@@ -1157,7 +1447,7 @@ pub fn build_image_args_with_scale(
                 vec!["-l".to_string(), "--cicp".to_string(), "1/13/0".to_string()]
             } else {
                 let q = match image_opts.quality {
-                    Some(val) => val.clamp(40, 95).to_string(),
+                    Some(val) => val.clamp(40, 99).to_string(),
                     None => match image_opts.tier {
                         QualityTier::Low => "86".to_string(),
                         QualityTier::Medium => "78".to_string(),
@@ -1166,9 +1456,10 @@ pub fn build_image_args_with_scale(
                 };
                 vec!["-q".to_string(), q]
             };
+            let speed = image_opts.speed.unwrap_or(6).clamp(3, 8).to_string();
             args.extend([
                 "-s".to_string(),
-                "6".to_string(),
+                speed,
                 "--jobs".to_string(),
                 "all".to_string(),
             ]);
@@ -1184,28 +1475,39 @@ pub fn build_image_args_with_scale(
             }
         }
         ImageCodec::Webp => {
-            let q = match image_opts.quality {
-                Some(val) => val.clamp(40, 95).to_string(),
-                None => match image_opts.tier {
-                    QualityTier::Low => "90".to_string(),
-                    QualityTier::Medium => "82".to_string(),
-                    QualityTier::High => "74".to_string(),
-                },
+            let is_lossless = image_opts.avif_lossless
+                || image_opts.quality.is_some_and(|val| val >= 100);
+            let q = if is_lossless {
+                "100".to_string()
+            } else {
+                match image_opts.quality {
+                    Some(val) => val.clamp(1, 99).to_string(),
+                    None => match image_opts.tier {
+                        QualityTier::Low => "90".to_string(),
+                        QualityTier::Medium => "82".to_string(),
+                        QualityTier::High => "74".to_string(),
+                    },
+                }
             };
             let metadata_flag = if image_opts.strip_metadata {
                 "icc"
             } else {
                 "all"
             };
-            let mut args = vec![
+            let method = image_opts.speed.unwrap_or(6).clamp(2, 6).to_string();
+            let mut args = Vec::new();
+            if is_lossless {
+                args.extend(["-lossless".to_string(), "-exact".to_string()]);
+            }
+            args.extend([
                 "-q".to_string(),
                 q,
                 "-m".to_string(),
-                "6".to_string(),
+                method,
                 "-mt".to_string(),
                 "-metadata".to_string(),
                 metadata_flag.to_string(),
-            ];
+            ]);
             if let Some((sw, sh)) = scale_dims {
                 args.extend(["-resize".to_string(), sw.to_string(), sh.to_string()]);
             }
@@ -1247,8 +1549,15 @@ pub fn build_image_args_with_scale(
                 args.extend(["-map_metadata".to_string(), "0".to_string()]);
             }
             append_metadata_overrides(&mut args, &image_opts.metadata_overrides);
+            let mut jpeg_filters = Vec::new();
             if let Some((sw, sh)) = scale_dims {
-                args.extend(["-vf".to_string(), format!("scale={sw}:{sh}:flags=lanczos")]);
+                jpeg_filters.push(format!("scale={sw}:{sh}:flags=lanczos"));
+            }
+            if let Some(dn) = static_image_denoise_filter(image_opts.denoise) {
+                jpeg_filters.push(dn.to_string());
+            }
+            if !jpeg_filters.is_empty() {
+                args.extend(["-vf".to_string(), jpeg_filters.join(",")]);
             }
             args.extend([
                 "-frames:v".to_string(),
@@ -1310,23 +1619,67 @@ pub fn build_image_args_with_scale(
     }
 }
 
+pub(super) fn avif_alpha_ordinal(info: &MediaInfo, ordinal: usize) -> Option<usize> {
+    info.streams.iter().filter(|s| s.codec_type == "video" && !s.attached_pic)
+        .enumerate().find(|(i, s)| *i != ordinal && s.nb_frames.unwrap_or(0) > 1
+            && s.pix_fmt.as_deref().is_some_and(|p| p.starts_with("gray")))
+        .map(|(i, _)| i)
+}
+
 /// The primary item of an AVIF sequence can be a one-frame preview.
 pub fn animated_avif_command(info: &MediaInfo, ordinal: usize, output: &str, opts: &ImageOptions,
-                            dims: Option<(u32,u32)>) -> ImageCommandSpec {
-    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-i", &info.path].map(String::from).to_vec();
-    let videos: Vec<_> = info.streams.iter().filter(|s| s.codec_type == "video" && !s.attached_pic).collect();
-    let alpha = videos.iter().enumerate().find(|(i,s)| *i != ordinal && s.nb_frames.unwrap_or(0)>1 &&
-        s.pix_fmt.as_deref().is_some_and(|p| p.starts_with("gray"))).map(|(i,_)|i);
+                            dims: Option<(u32,u32)>, plays: Option<u32>) -> ImageCommandSpec {
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-y"].map(String::from).to_vec();
+    // Decode one full cycle. The destination stores playback count in its header.
+    args.extend(["-ignore_editlist", "1"].map(String::from));
+    args.extend(["-i", &info.path].map(String::from));
+    let alpha = avif_alpha_ordinal(info, ordinal);
     let color_bits = if opts.codec == ImageCodec::Png { opts.png_color_bits } else { None };
     let scale = png_filter(dims, color_bits);
-    if let Some(mask) = alpha.filter(|_|opts.codec != ImageCodec::Avif) {
-        let mut filter = format!("[0:v:{ordinal}][0:v:{mask}]alphamerge");
-        if let Some(scale) = scale {filter.push(',');filter.push_str(&scale);}
-        args.extend(["-filter_complex".into(),format!("{filter}[out]"),"-map".into(),"[out]".into()]);
+    let denoise = if opts.avif_lossless || opts.codec == ImageCodec::Png {
+        None
     } else {
-        args.extend(["-map".into(),format!("0:v:{ordinal}")]);
-        if let Some(mask) = alpha {args.extend(["-map".into(),format!("0:v:{mask}")]);}
-        if let Some(scale) = scale {args.extend(["-filter:v".into(),scale]);}
+        animated_image_denoise_filter(opts.denoise)
+    };
+    let mut color_filters = Vec::new();
+    if let Some(s) = &scale {
+        color_filters.push(s.clone());
+    }
+    if let Some(dn) = denoise {
+        color_filters.push(dn.to_string());
+    }
+    let color_filter = (!color_filters.is_empty()).then(|| color_filters.join(","));
+
+    if let Some(mask) = alpha.filter(|_| opts.codec != ImageCodec::Avif) {
+        let filter = if let Some(dn) = denoise {
+            let mut merged = format!("[0:v:{ordinal}]{dn}[dn];[dn][0:v:{mask}]alphamerge");
+            if let Some(s) = &scale {
+                merged.push(',');
+                merged.push_str(s);
+            }
+            merged
+        } else {
+            let mut merged = format!("[0:v:{ordinal}][0:v:{mask}]alphamerge");
+            if let Some(s) = &scale {
+                merged.push(',');
+                merged.push_str(s);
+            }
+            merged
+        };
+        args.extend(["-filter_complex".into(), format!("{filter}[out]"), "-map".into(), "[out]".into()]);
+    } else {
+        args.extend(["-map".into(), format!("0:v:{ordinal}")]);
+        if let Some(mask) = alpha {
+            args.extend(["-map".into(), format!("0:v:{mask}")]);
+            if let Some(cf) = &color_filter {
+                args.extend(["-filter:v:0".into(), cf.clone()]);
+            }
+            if let Some(s) = &scale {
+                args.extend(["-filter:v:1".into(), s.clone()]);
+            }
+        } else if let Some(cf) = &color_filter {
+            args.extend(["-filter:v".into(), cf.clone()]);
+        }
     }
     args.extend(["-fps_mode".into(),"passthrough".into(),"-map_metadata".into(),
         if opts.strip_metadata {"-1".into()} else {"0".into()}]);
@@ -1334,15 +1687,32 @@ pub fn animated_avif_command(info: &MediaInfo, ordinal: usize, output: &str, opt
     match opts.codec {
         ImageCodec::Avif => {
             let crf=if opts.avif_lossless {0} else {63u32.saturating_sub(u32::from(q)*63/100)};
-            args.extend(["-c:v","libaom-av1","-cpu-used","6","-b:v","0","-crf"].map(String::from));
+            let speed = opts.speed.unwrap_or(6).clamp(3, 8).to_string();
+            args.extend(["-c:v","libaom-av1","-cpu-used",&speed,"-b:v","0","-crf"].map(String::from));
             args.push(crf.to_string());
             if opts.avif_lossless {args.extend(["-aom-params".into(),"lossless=1".into()]);}
+            if let Some(plays) = plays {
+                args.extend(["-loop".into(), plays.to_string()]);
+            }
             args.extend(["-f".into(),"avif".into()]);
         }
         ImageCodec::Webp => {
-            args.extend(["-c:v".into(),"libwebp_anim".into(),"-quality".into(),q.to_string(),"-loop".into(),"0".into()]);
+            let is_lossless =
+                opts.avif_lossless || opts.quality.is_some_and(|val| val >= 100);
+            let method = opts.speed.unwrap_or(6).clamp(2, 6).to_string();
+            args.extend([
+                // Encode each frame independently so the muxer cannot merge adjacent frames.
+                "-c:v".into(), "libwebp".into(),
+                "-enc_time_base".into(), "1:1000".into(),
+                "-compression_level".into(), method,
+                "-quality".into(), if is_lossless { "100".into() } else { q.to_string() },
+                "-loop".into(), "0".into(),
+            ]);
+            if is_lossless {
+                args.extend(["-lossless".into(), "1".into()]);
+            }
         }
-        ImageCodec::Png => {args.extend(["-c:v","apng","-plays","0","-f","apng"].map(String::from));}
+        ImageCodec::Png => {args.extend(["-c:v","apng","-enc_time_base","1:1000","-plays","0","-f","apng"].map(String::from));}
         ImageCodec::Jpeg => unreachable!("Single-frame JPEG cannot represent an animation"),
     }
     args.push(output.into());
@@ -1360,17 +1730,34 @@ pub fn needs_intermediate_png_for_image(input_path: &str, codec: ImageCodec) -> 
             ext.as_str(),
             "webp" | "bmp" | "tif" | "tiff" | "avif" | "heic" | "heif"
         ),
-        ImageCodec::Webp => matches!(ext.as_str(), "bmp" | "avif" | "heic" | "heif"),
+        ImageCodec::Webp => matches!(
+            ext.as_str(),
+            "bmp" | "tif" | "tiff" | "avif" | "heic" | "heif"
+        ),
         ImageCodec::Jpeg | ImageCodec::Png => matches!(ext.as_str(), "avif" | "heic" | "heif"),
     }
 }
 
 /// Builds FFmpeg arguments to decode a static image (including AVIF/HEIF with auxiliary gray alpha track)
-/// into a lossless intermediate PNG, preserving transparency and optional Lanczos scaling.
+/// into a lossless intermediate PNG, preserving transparency and optional Lanczos scaling / denoise.
 pub fn build_static_image_decode_png_args(
     info: &MediaInfo,
     output_png: &str,
     scale_dims: Option<(u32, u32)>,
+) -> Vec<String> {
+    build_static_image_decode_png_args_with_denoise(
+        info,
+        output_png,
+        scale_dims,
+        ImageDenoiseLevel::Off,
+    )
+}
+
+pub fn build_static_image_decode_png_args_with_denoise(
+    info: &MediaInfo,
+    output_png: &str,
+    scale_dims: Option<(u32, u32)>,
+    denoise: ImageDenoiseLevel,
 ) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -1381,6 +1768,7 @@ pub fn build_static_image_decode_png_args(
         "-i".to_string(),
         info.path.clone(),
     ];
+    let dn_filter = static_image_denoise_filter(denoise);
 
     if let Some(grid) = &info.tile_grid {
         if !grid.tile_streams.is_empty() {
@@ -1407,6 +1795,10 @@ pub fn build_static_image_decode_png_args(
                         );
                         if let Some((sw, sh)) = scale_dims {
                             filter.push_str(&format!(",scale={sw}:{sh}:flags=lanczos"));
+                        }
+                        if let Some(dn) = dn_filter {
+                            filter.push(',');
+                            filter.push_str(dn);
                         }
                         args.extend([
                             "-filter_complex".to_string(),
@@ -1467,6 +1859,10 @@ pub fn build_static_image_decode_png_args(
             if let Some((sw, sh)) = scale_dims {
                 filter.push_str(&format!(",scale={sw}:{sh}:flags=lanczos"));
             }
+            if let Some(dn) = dn_filter {
+                filter.push(',');
+                filter.push_str(dn);
+            }
             args.extend([
                 "-filter_complex".to_string(),
                 format!("{filter}[out]"),
@@ -1478,8 +1874,15 @@ pub fn build_static_image_decode_png_args(
         }
     }
 
+    let mut vf_parts = Vec::new();
     if let Some((sw, sh)) = scale_dims {
-        args.extend(["-vf".to_string(), format!("scale={sw}:{sh}:flags=lanczos")]);
+        vf_parts.push(format!("scale={sw}:{sh}:flags=lanczos"));
+    }
+    if let Some(dn) = dn_filter {
+        vf_parts.push(dn.to_string());
+    }
+    if !vf_parts.is_empty() {
+        args.extend(["-vf".to_string(), vf_parts.join(",")]);
     }
     args.extend([
         "-frames:v".to_string(),
@@ -1496,6 +1899,7 @@ pub fn build_static_image_decode_png_args(
 pub fn repack_animated_webp_chunks(
     orig_path: &Path,
     reencoded_frames: &[std::path::PathBuf],
+    delays: &[u32],
     output_path: &Path,
     (width, height): (u32, u32),
     strip_metadata: bool,
@@ -1508,7 +1912,10 @@ pub fn repack_animated_webp_chunks(
     }
     let mut body = Vec::with_capacity(bytes.len() / 2);
     let mut pos = 12usize;
-    let mut frame_idx = 0usize;
+    let mut wrote_frames = false;
+    if reencoded_frames.is_empty() || reencoded_frames.len() != delays.len() {
+        return false;
+    }
 
     while pos + 8 <= bytes.len() {
         let fourcc = &bytes[pos..pos + 4];
@@ -1532,52 +1939,79 @@ pub fn repack_animated_webp_chunks(
         } else if fourcc == b"ANIM" || fourcc == b"ICCP" || (!strip_metadata && matches!(fourcc, b"EXIF" | b"XMP ")) {
             let chunk_total = 8 + sz + (sz % 2);
             body.extend_from_slice(&bytes[pos..pos + chunk_total]);
-        } else if fourcc == b"ANMF" && sz > 16 && frame_idx < reencoded_frames.len() {
-            let Ok(enc_bytes) = std::fs::read(&reencoded_frames[frame_idx]) else {
-                return false;
-            };
-            frame_idx += 1;
-            if enc_bytes.len() <= 12 || &enc_bytes[0..4] != b"RIFF" || &enc_bytes[8..12] != b"WEBP"
-            {
-                return false;
+        } else if fourcc == b"ANMF" && sz > 16 && !wrote_frames {
+            for (frame, delay) in reencoded_frames.iter().zip(delays) {
+                if !append_webp_frame(&mut body, frame, width, height, &delay.to_le_bytes()[..3]) {
+                    return false;
+                }
             }
-            let mut sub_start = 12usize;
-            if enc_bytes.len() >= 30 && &enc_bytes[12..16] == b"VP8X" {
-                let vp8x_sz = u32::from_le_bytes([
-                    enc_bytes[16],
-                    enc_bytes[17],
-                    enc_bytes[18],
-                    enc_bytes[19],
-                ]) as usize;
-                sub_start = (20 + vp8x_sz + (vp8x_sz % 2)).min(enc_bytes.len());
-            }
-            let frame_bitstream = &enc_bytes[sub_start..];
-            let new_anmf_sz = (16 + frame_bitstream.len()) as u32;
-            body.extend_from_slice(b"ANMF");
-            body.extend_from_slice(&new_anmf_sz.to_le_bytes());
-            body.extend_from_slice(&[0;6]);
-            body.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
-            body.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
-            body.extend_from_slice(&bytes[payload+12..payload+15]);
-            body.push(2); // A composited canvas replaces the previous frame without blending.
-            body.extend_from_slice(frame_bitstream);
-            if new_anmf_sz % 2 == 1 {
-                body.push(0);
-            }
+            wrote_frames = true;
         }
         pos = payload + sz + (sz % 2);
     }
 
-    if frame_idx == 0 {
-        return false;
+    wrote_frames && write_webp_animation(output_path, &body).is_ok()
+}
+
+fn write_webp_animation(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let size = u32::try_from(body.len() + 4)
+        .map_err(|_| std::io::Error::other("WebP excede o limite de 4 GiB"))?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    out.write_all(b"RIFF")?;
+    out.write_all(&size.to_le_bytes())?;
+    out.write_all(b"WEBP")?;
+    out.write_all(body)?;
+    out.flush()
+}
+
+fn append_webp_frame(body: &mut Vec<u8>, path: &Path, width: u32, height: u32, delay: &[u8]) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") { return false; }
+    let start = body.len();
+    body.extend_from_slice(b"ANMF");
+    body.extend_from_slice(&[0; 10]); // Size placeholder and zero canvas offsets.
+    body.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+    body.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+    body.extend_from_slice(delay);
+    body.push(2); // Composited full frame replaces the canvas.
+    let mut pos = 12;
+    let mut has_image = false;
+    while let Some(header) = bytes.get(pos..pos + 8) {
+        let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let end = pos + 8 + size + size % 2;
+        let Some(chunk) = bytes.get(pos..end) else { return false };
+        if matches!(&header[..4], b"ALPH" | b"VP8 " | b"VP8L") {
+            body.extend_from_slice(chunk);
+            has_image |= &header[..4] != b"ALPH";
+        }
+        pos = end;
     }
-    let riff_sz = (4 + body.len()) as u32;
-    let mut out = Vec::with_capacity(8 + riff_sz as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_sz.to_le_bytes());
-    out.extend_from_slice(b"WEBP");
-    out.extend_from_slice(&body);
-    std::fs::write(output_path, &out).is_ok()
+    let Ok(size) = u32::try_from(body.len() - start - 8) else { return false };
+    body[start + 4..start + 8].copy_from_slice(&size.to_le_bytes());
+    has_image
+}
+
+pub fn pack_animation_as_webp(
+    frames: &[std::path::PathBuf], delays: &[u32], loops: u16, (width, height): (u32, u32),
+    output: &Path,
+) -> std::io::Result<()> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"VP8X");
+    body.extend_from_slice(&10u32.to_le_bytes());
+    body.extend_from_slice(&[0x12, 0, 0, 0]); // Alpha and animation.
+    body.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+    body.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+    body.extend_from_slice(b"ANIM");
+    body.extend_from_slice(&6u32.to_le_bytes());
+    body.extend_from_slice(&[0; 4]); // Transparent background.
+    body.extend_from_slice(&loops.to_le_bytes());
+    for (frame, delay) in frames.iter().zip(delays) {
+        if !append_webp_frame(&mut body, frame, width, height, &delay.to_le_bytes()[..3]) {
+            return Err(std::io::Error::other("Quadro WebP inválido"));
+        }
+    }
+    write_webp_animation(output, &body)
 }
 
 /// Standard RFC 4648 base64 encoder (avoids adding external base64 dependency).
@@ -1695,6 +2129,7 @@ mod tests {
 
     fn base_audio_opts() -> AudioOptions {
         AudioOptions {
+            mono: false,
             enabled: true,
             codec: AudioCodec::Opus,
             tier: QualityTier::Medium,
@@ -1793,6 +2228,84 @@ mod tests {
     }
 
     #[test]
+    fn svtav1_preset_allows_4_clamps_below_4_and_defaults_to_6() {
+        let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json"))
+            .unwrap();
+
+        let mut p4 = base_video_opts();
+        p4.preset = Some(4);
+        let p4_args = build_video_ffmpeg_args(&info, "tmp.mp4", &p4, &base_audio_opts(), true);
+        assert!(p4_args.windows(2).any(|w| w == ["-preset", "4"]));
+
+        let mut p2 = base_video_opts();
+        p2.preset = Some(2);
+        let p2_args = build_video_ffmpeg_args(&info, "tmp.mp4", &p2, &base_audio_opts(), true);
+        assert!(p2_args.windows(2).any(|w| w == ["-preset", "4"]));
+
+        let mut pnone = base_video_opts();
+        pnone.preset = None;
+        let pnone_args = build_video_ffmpeg_args(&info, "tmp.mp4", &pnone, &base_audio_opts(), true);
+        assert!(pnone_args.windows(2).any(|w| w == ["-preset", "6"]));
+
+        // If preset=4 reaches non-SVT codecs after switching codec families, it maps safely to slowest supported preset
+        let mut x265_p4 = base_video_opts();
+        x265_p4.codec = VideoCodec::HevcCpu;
+        x265_p4.rate_control = VideoRateControl::ConstantQuality(26);
+        x265_p4.preset = Some(4);
+        let x265_args = build_video_ffmpeg_args(&info, "tmp.mp4", &x265_p4, &base_audio_opts(), true);
+        assert!(x265_args.windows(2).any(|w| w == ["-preset", "slower"]));
+
+        // Adaptive SVT-AV1 default preset: <= 720p uses 5, >= 1080p uses 6, explicit Some(6) is respected
+        let mut hd_info = info.clone();
+        hd_info.streams[0].width = Some(1280);
+        hd_info.streams[0].height = Some(720);
+        let hd_auto = build_video_ffmpeg_args(&hd_info, "tmp.mp4", &pnone, &base_audio_opts(), true);
+        assert!(hd_auto.windows(2).any(|w| w == ["-preset", "5"]));
+
+        let mut hd_explicit = base_video_opts();
+        hd_explicit.preset = Some(6);
+        let hd_p6 = build_video_ffmpeg_args(&hd_info, "tmp.mp4", &hd_explicit, &base_audio_opts(), true);
+        assert!(hd_p6.windows(2).any(|w| w == ["-preset", "6"]));
+    }
+
+    #[test]
+    fn h264_cpu_and_gpu_commands_emit_8bit_legacy_flags() {
+        let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json"))
+            .unwrap();
+
+        let mut h264_cpu = base_video_opts();
+        h264_cpu.codec = VideoCodec::H264Cpu;
+        let cpu_args = build_video_ffmpeg_args(&info, "tmp.mp4", &h264_cpu, &base_audio_opts(), true);
+        assert!(cpu_args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-profile:v", "high"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-crf", "24"]));
+
+        let mut h264_2pass = h264_cpu.clone();
+        h264_2pass.rate_control = VideoRateControl::VbrKbps(1800);
+        let pass2_args = build_video_ffmpeg_args_with_pass(
+            &info,
+            "tmp.mp4",
+            &h264_2pass,
+            &base_audio_opts(),
+            false,
+            TwoPassMode::Pass2,
+            Some("C:/tmp/log"),
+        );
+        assert!(pass2_args.windows(2).any(|w| w == ["-pass", "2"]));
+        assert!(pass2_args.windows(2).any(|w| w == ["-passlogfile", "C:/tmp/log"]));
+        assert!(pass2_args.windows(2).any(|w| w == ["-b:v", "1800k"]));
+
+        for gpu_codec in [VideoCodec::H264Nvenc, VideoCodec::H264Qsv, VideoCodec::H264Amf] {
+            let mut gpu_opts = base_video_opts();
+            gpu_opts.codec = gpu_codec;
+            let gpu_args =
+                build_video_ffmpeg_args(&info, "tmp.mp4", &gpu_opts, &base_audio_opts(), true);
+            assert!(gpu_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        }
+    }
+
+    #[test]
     fn av1_vaapi_uploads_frames_after_software_filters() {
         let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json"))
             .unwrap();
@@ -1811,6 +2324,49 @@ mod tests {
         let args = build_video_ffmpeg_args(&info, "tmp.mp4", &video, &base_audio_opts(), true);
         assert!(args.windows(2).any(|pair| pair == ["-b:v", "1500k"]));
         assert!(!args.iter().any(|arg| arg == "-rc_mode"));
+    }
+
+    #[test]
+    fn vp9_gpu_builders_use_expected_qsv_and_vaapi_flags() {
+        let info = parse_ffprobe_json("sample.mp4", include_str!("fixtures/progressive_mp4.json"))
+            .unwrap();
+        let (ext, _) = video_output_ext_for_video_options(
+            &info,
+            &VideoOptions {
+                codec: VideoCodec::Vp9Qsv,
+                ..base_video_opts()
+            },
+        );
+        assert_eq!(ext, "webm");
+
+        let mut qsv_cq = base_video_opts();
+        qsv_cq.codec = VideoCodec::Vp9Qsv;
+        qsv_cq.rate_control = VideoRateControl::ConstantQuality(34);
+        qsv_cq.preset = Some(8);
+        let qsv_args = build_video_ffmpeg_args(&info, "tmp.webm", &qsv_cq, &base_audio_opts(), true);
+        assert!(qsv_args.windows(2).any(|w| w == ["-c:v", "vp9_qsv"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-preset", "fast"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-global_quality:v", "34"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        let mut qsv_vbr = base_video_opts();
+        qsv_vbr.codec = VideoCodec::Vp9Qsv;
+        qsv_vbr.rate_control = VideoRateControl::VbrKbps(1600);
+        let qsv_vbr_args =
+            build_video_ffmpeg_args(&info, "tmp.webm", &qsv_vbr, &base_audio_opts(), true);
+        assert!(qsv_vbr_args.windows(2).any(|w| w == ["-b:v", "1600k"]));
+        assert!(qsv_vbr_args.windows(2).any(|w| w == ["-maxrate", "2560k"]));
+
+        let mut vaapi_opts = base_video_opts();
+        vaapi_opts.codec = VideoCodec::Vp9Vaapi;
+        vaapi_opts.denoise_enabled = true;
+        let vaapi_args =
+            build_video_ffmpeg_args(&info, "tmp.webm", &vaapi_opts, &base_audio_opts(), true);
+        assert!(vaapi_args.windows(2).any(|w| w == ["-c:v", "vp9_vaapi"]));
+        assert!(vaapi_args.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
+        assert!(vaapi_args
+            .windows(2)
+            .any(|w| w == ["-vf", "hqdn3d=1.5:1.5:3:3,format=nv12,hwupload"]));
     }
 
     #[test]
@@ -1839,7 +2395,7 @@ mod tests {
         x265_adv.preset = Some(5);
         let x265_mkv_args =
             build_video_ffmpeg_args(&mkv_info, "tmp.mkv", &x265_adv, &base_audio_opts(), true);
-        assert!(x265_mkv_args.windows(2).any(|w| w == ["-preset", "slow"]));
+        assert!(x265_mkv_args.windows(2).any(|w| w == ["-preset", "slower"]));
         assert!(x265_mkv_args.windows(2).any(|w| w == ["-crf", "22"]));
         assert!(!x265_mkv_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
 
@@ -1947,8 +2503,8 @@ mod tests {
             .unwrap();
 
         let qsv_cases = [
-            (Some(5), "slow"),
-            (Some(6), "medium"),
+            (Some(5), "slower"),
+            (Some(6), "slow"),
             (Some(7), "medium"),
             (None, "medium"),
             (Some(8), "fast"),
@@ -1983,7 +2539,7 @@ mod tests {
         }
 
         let amf_cases = [
-            (Some(5), "quality"),
+            (Some(5), "high_quality"),
             (Some(6), "quality"),
             (Some(7), "balanced"),
             (None, "balanced"),
@@ -2014,7 +2570,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2033,7 +2592,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: Some(80),
                 avif_lossless: true,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2052,7 +2614,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2071,7 +2636,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2090,7 +2658,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2110,7 +2681,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2131,7 +2705,10 @@ mod tests {
                 metadata_overrides: Default::default(),
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2167,6 +2744,7 @@ mod tests {
             &mp3_info,
             "tmp.mp3",
             &AudioOptions {
+                mono: false,
                 enabled: true,
                 codec: AudioCodec::Mp3,
                 tier: QualityTier::Low,
@@ -2199,6 +2777,7 @@ mod tests {
             bit_rate: None,
             channels: None,
             channel_layout: None,
+            duration_s: None,
             attached_pic: false,
             nb_frames: None,
             attachment_bytes: 0,
@@ -2314,7 +2893,10 @@ mod tests {
                 },
                 quality: None,
                 avif_lossless: false,
+                animation: Default::default(),
                 png_color_bits: None,
+                speed: None,
+                denoise: ImageDenoiseLevel::Off,
                 keep_optimized_formats: true,
                 scale: ScaleMode::Original,
             },
@@ -2444,12 +3026,15 @@ mod tests {
             metadata_overrides: Default::default(),
             quality: Some(74),
             avif_lossless: false,
+            animation: Default::default(),
             png_color_bits: None,
+            speed: None,
+            denoise: ImageDenoiseLevel::Off,
             keep_optimized_formats: true,
             scale: ScaleMode::Original,
         };
         let info = parse_ffprobe_json("image.avif", include_str!("fixtures/progressive_mp4.json")).unwrap();
-        let spec = animated_avif_command(&info, 0, "out.avif", &opts, None);
+        let spec = animated_avif_command(&info, 0, "out.avif", &opts, None, Some(3));
         assert!(spec.args.windows(2).any(|w| w == ["-map", "0:v:0"]));
         assert!(spec.args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
         assert!(spec.args.windows(2).any(|w| w == ["-f", "avif"]));
@@ -2465,7 +3050,10 @@ mod tests {
             metadata_overrides: Default::default(),
             quality: Some(100),
             avif_lossless: true,
+            animation: Default::default(),
             png_color_bits: None,
+            speed: None,
+            denoise: ImageDenoiseLevel::Off,
             keep_optimized_formats: true,
             scale: ScaleMode::Original,
         };
@@ -2473,6 +3061,84 @@ mod tests {
         assert_eq!(spec.sidecar, "avifenc");
         assert!(spec.args.iter().any(|a| a == "-l"));
         assert!(spec.args.windows(2).any(|w| w == ["--cicp", "1/13/0"]));
+    }
+
+    #[test]
+    fn webp_lossless_static_emits_lossless_flag() {
+        let opts = ImageOptions {
+            enabled: true,
+            codec: ImageCodec::Webp,
+            tier: QualityTier::High,
+            strip_metadata: true,
+            metadata_overrides: Default::default(),
+            quality: Some(100),
+            avif_lossless: true,
+            animation: Default::default(),
+            png_color_bits: None,
+            speed: Some(6),
+            denoise: ImageDenoiseLevel::Off,
+            keep_optimized_formats: true,
+            scale: ScaleMode::Original,
+        };
+        let spec = build_image_args_with_scale("in.png", "out.webp", &opts, None);
+        assert_eq!(spec.sidecar, "cwebp");
+        assert!(spec.args.iter().any(|a| a == "-lossless"));
+        assert!(spec.args.windows(2).any(|w| w == ["-q", "100"]));
+    }
+
+    #[test]
+    fn webp_lossless_animated_emits_lossless_flag() {
+        let info = crate::media::probe::MediaInfo {
+            path: "anim.gif".into(),
+            size_bytes: 8000,
+            format_name: "gif".into(),
+            duration_s: Some(1.0),
+            bit_rate: None,
+            chapters: 0,
+            avif_density: None,
+            tile_grid: None,
+            streams: vec![crate::media::probe::StreamInfo {
+                index: 0,
+                codec_type: "video".into(),
+                codec_name: Some("gif".into()),
+                width: Some(64),
+                height: Some(64),
+                field_order: None,
+                bit_rate: None,
+                channels: None,
+                channel_layout: None,
+                duration_s: None,
+                attached_pic: false,
+                nb_frames: Some(10),
+                pix_fmt: Some("bgra".into()),
+                color_transfer: None,
+                attachment_bytes: 0,
+                nominal_fps: None,
+                attachment_name: None,
+                attachment_mime: None,
+                fps: None,
+            }],
+        };
+        let opts = ImageOptions {
+            enabled: true,
+            codec: ImageCodec::Webp,
+            tier: QualityTier::High,
+            strip_metadata: true,
+            metadata_overrides: Default::default(),
+            quality: Some(100),
+            avif_lossless: true,
+            animation: Default::default(),
+            png_color_bits: None,
+            speed: Some(6),
+            denoise: ImageDenoiseLevel::Off,
+            keep_optimized_formats: true,
+            scale: ScaleMode::Original,
+        };
+        let spec = animated_avif_command(&info, 0, "out.webp", &opts, None, None);
+        assert_eq!(spec.sidecar, "ffmpeg");
+        assert!(spec.args.windows(2).any(|w| w == ["-c:v", "libwebp"]));
+        assert!(spec.args.windows(2).any(|w| w == ["-lossless", "1"]));
+        assert!(spec.args.windows(2).any(|w| w == ["-quality", "100"]));
     }
 
     #[test]
@@ -2497,6 +3163,7 @@ mod tests {
                     bit_rate: None,
                     channels: None,
                     channel_layout: None,
+                    duration_s: None,
                     attached_pic: false,
                     nb_frames: Some(1),
                     pix_fmt: Some("yuv420p".into()),
@@ -2517,6 +3184,7 @@ mod tests {
                     bit_rate: None,
                     channels: None,
                     channel_layout: None,
+                    duration_s: None,
                     attached_pic: false,
                     nb_frames: Some(1),
                     pix_fmt: Some("gray".into()),
@@ -2604,6 +3272,7 @@ mod tests {
                     bit_rate: None,
                     channels: None,
                     channel_layout: None,
+                    duration_s: None,
                     attached_pic: false,
                     nb_frames: Some(1),
                     pix_fmt: Some("yuvj420p".into()),
@@ -2624,6 +3293,7 @@ mod tests {
                     bit_rate: None,
                     channels: None,
                     channel_layout: None,
+                    duration_s: None,
                     attached_pic: false,
                     nb_frames: Some(1),
                     pix_fmt: Some("gray".into()),
@@ -2666,6 +3336,7 @@ mod tests {
                     bit_rate: None,
                     channels: None,
                     channel_layout: None,
+                    duration_s: None,
                     attached_pic: false,
                     nb_frames: Some(1),
                     pix_fmt: Some("yuvj420p".into()),
@@ -2686,6 +3357,7 @@ mod tests {
                     bit_rate: None,
                     channels: None,
                     channel_layout: None,
+                    duration_s: None,
                     attached_pic: false,
                     nb_frames: Some(1),
                     pix_fmt: Some("gray".into()),
@@ -2700,5 +3372,61 @@ mod tests {
         };
         let mm_args = build_static_image_decode_png_args(&mismatched, "out.png", None);
         assert!(!mm_args.iter().any(|a| a.contains("alphamerge")));
+    }
+
+    #[test]
+    fn image_speed_presets_and_denoise_filters_match_rules() {
+        let mut opts = ImageOptions {
+            enabled: true,
+            codec: ImageCodec::Avif,
+            tier: QualityTier::Medium,
+            strip_metadata: true,
+            metadata_overrides: Default::default(),
+            quality: Some(78),
+            speed: Some(1), // below min -> clamps to 3
+            denoise: ImageDenoiseLevel::Light,
+            avif_lossless: false,
+            animation: Default::default(),
+            png_color_bits: None,
+            keep_optimized_formats: true,
+            scale: ScaleMode::Original,
+        };
+        let avif_spec = build_image_args("in.png", "out.avif", &opts);
+        assert!(avif_spec.args.windows(2).any(|w| w == ["-s", "3"]));
+
+        opts.codec = ImageCodec::Webp;
+        opts.speed = Some(9); // above max -> clamps to 6
+        let webp_spec = build_image_args("in.png", "out.webp", &opts);
+        assert!(webp_spec.args.windows(2).any(|w| w == ["-m", "6"]));
+
+        opts.codec = ImageCodec::Jpeg;
+        opts.denoise = ImageDenoiseLevel::Moderate;
+        let jpg_spec = build_image_args("in.png", "out.jpg", &opts);
+        assert!(jpg_spec.args.iter().any(|a| a.contains("bilateral=sigmaS=3.2:sigmaR=0.07:planes=7")));
+
+        opts.codec = ImageCodec::Png;
+        let png_spec = build_image_args("in.png", "out.png", &opts);
+        assert!(!png_spec.args.iter().any(|a| a.contains("bilateral")));
+
+        let info = parse_ffprobe_json("image.avif", include_str!("fixtures/progressive_mp4.json")).unwrap();
+        let dec_args = build_static_image_decode_png_args_with_denoise(
+            &info,
+            "out.png",
+            Some((1280, 720)),
+            ImageDenoiseLevel::Light,
+        );
+        assert!(dec_args.windows(2).any(|w| {
+            w[0] == "-vf" && w[1].contains("scale=1280:720:flags=lanczos,bilateral=sigmaS=1.8:sigmaR=0.04:planes=7")
+        }));
+
+        // Quality 96..99 is preserved for AVIF and WebP without silent clamping to 95
+        opts.codec = ImageCodec::Avif;
+        opts.quality = Some(98);
+        let avif_q98 = build_image_args("in.png", "out.avif", &opts);
+        assert!(avif_q98.args.windows(2).any(|w| w == ["-q", "98"]));
+
+        opts.codec = ImageCodec::Webp;
+        let webp_q98 = build_image_args("in.png", "out.webp", &opts);
+        assert!(webp_q98.args.windows(2).any(|w| w == ["-q", "98"]));
     }
 }

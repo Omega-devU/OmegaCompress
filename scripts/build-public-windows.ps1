@@ -9,7 +9,8 @@ $project = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $stage = Join-Path $project "src-tauri/target/public-windows"
 $stageTauri = Join-Path $stage "src-tauri"
 $bin = Join-Path $stageTauri "binaries"
-$release = Join-Path $stageTauri "target/release"
+$target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $stageTauri) } else { Join-Path $stageTauri "target" }
+$release = Join-Path $target "release"
 $destination = if ($OutputDir) { [IO.Path]::GetFullPath($OutputDir) } else { Join-Path $project "github" }
 $triple = "x86_64-pc-windows-msvc"
 
@@ -103,4 +104,4 @@ foreach ($resource in $resources.GetEnumerator()) {
     $portableNames += $resource.Value
 }
 $portableFiles = $portableNames | ForEach-Object { Join-Path $portable $_ }
-Compress-Archive -LiteralPath $portableFiles -DestinationPath (Join-Path $destination "$stem-portatil.zip") -Force
+Compress-Archive -LiteralPath $portableFiles -DestinationPath (Join-Path $destination "$stem-portable.zip") -Force

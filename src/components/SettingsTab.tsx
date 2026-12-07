@@ -1,4 +1,6 @@
+import { useEffect, useRef, useState } from "react";
 import { ResetButton } from "./ResetButton";
+import { SlidingPillTrack } from "./SlidingPillTrack";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Bell, FileWarning, FolderOpen, Languages, Monitor, Moon, RotateCcw, Sun, ZoomIn } from "lucide-react";
 import { useI18n } from "../i18n";
@@ -16,6 +18,7 @@ interface SettingsTabProps {
   onChangeDefaultOutputDir: (dir: string) => void;
   onRestoreNotices?: () => void;
   onResetSettings?: () => void;
+  resetSpinTick?: number;
   rememberSettings: boolean;
   onChangeRememberSettings: (enabled: boolean) => void;
   startAdvanced: boolean;
@@ -35,6 +38,7 @@ export function SettingsTab({
   onChangeDefaultOutputDir,
   onRestoreNotices,
   onResetSettings,
+  resetSpinTick = 0,
   rememberSettings,
   onChangeRememberSettings,
   startAdvanced,
@@ -45,6 +49,32 @@ export function SettingsTab({
   onChangeHideLossyWarning,
 }: SettingsTabProps) {
   const { lang, setLang, tr } = useI18n();
+  const [autoDirSpinning, setAutoDirSpinning] = useState(false);
+  const [autoDirSpinKey, setAutoDirSpinKey] = useState(0);
+  const [themePopTick, setThemePopTick] = useState(0);
+  const autoDirTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (autoDirTimerRef.current) clearTimeout(autoDirTimerRef.current);
+    };
+  }, []);
+
+  function triggerAutoDirSpin() {
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    if (autoDirTimerRef.current) clearTimeout(autoDirTimerRef.current);
+    setAutoDirSpinning(true);
+    setAutoDirSpinKey((k) => k + 1);
+    autoDirTimerRef.current = setTimeout(() => {
+      setAutoDirSpinning(false);
+      autoDirTimerRef.current = null;
+    }, 420);
+  }
 
   async function handlePickDefaultDir() {
     const dir = await open({
@@ -74,10 +104,21 @@ export function SettingsTab({
               )}
             </p>
           </div>
-          {onResetSettings && <ResetButton onClick={onResetSettings} />}
+          <ResetButton
+            visible={Boolean(onResetSettings)}
+            spinOnClick={false}
+            externalSpinTick={resetSpinTick}
+            onClick={() => onResetSettings?.()}
+          />
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <SlidingPillTrack
+          role="group"
+          aria-label={tr("Idioma", "Language")}
+          selection={lang}
+          indicatorClassName="rounded-xl border-2 border-emerald-500 bg-emerald-500/10"
+          className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+        >
           {(
             [
               { id: "pt", label: "Português (Brasil)", tag: "PT-BR" },
@@ -87,10 +128,11 @@ export function SettingsTab({
             <button
               key={id}
               type="button"
+              aria-pressed={lang === id}
               onClick={() => setLang(id)}
-              className={`flex items-center justify-between gap-2.5 p-3.5 rounded-xl border-2 text-sm font-semibold transition cursor-pointer ${
+              className={`relative z-10 flex items-center justify-between gap-2.5 p-3.5 rounded-xl border-2 text-sm font-semibold transition-colors cursor-pointer ${
                 lang === id
-                  ? "border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  ? "border-transparent bg-transparent text-emerald-700 dark:text-emerald-300"
                   : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
               }`}
             >
@@ -100,7 +142,7 @@ export function SettingsTab({
               </span>
             </button>
           ))}
-        </div>
+        </SlidingPillTrack>
       </section>
 
       {/* Theme */}
@@ -117,29 +159,69 @@ export function SettingsTab({
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <SlidingPillTrack
+          role="group"
+          aria-label={tr("Aparência", "Appearance")}
+          selection={theme}
+          indicatorClassName="rounded-xl border-2 border-emerald-500 bg-emerald-500/10"
+          className="grid grid-cols-1 sm:grid-cols-3 gap-3"
+        >
           {(
             [
-              { id: "system", label: tr("Sistema", "System"), Icon: Monitor },
-              { id: "light", label: tr("Claro", "Light"), Icon: Sun },
-              { id: "dark", label: tr("Escuro", "Dark"), Icon: Moon },
+              {
+                id: "system",
+                label: tr("Sistema", "System"),
+                Icon: Monitor,
+                hoverClass:
+                  "transition-transform duration-200 ease-out group-hover:-translate-y-0.5 group-hover:scale-105 motion-reduce:transition-none motion-reduce:group-hover:translate-y-0 motion-reduce:group-hover:scale-100",
+                popClass: "theme-icon-system-pop",
+              },
+              {
+                id: "light",
+                label: tr("Claro", "Light"),
+                Icon: Sun,
+                hoverClass:
+                  "transition-transform duration-300 ease-out group-hover:rotate-45 group-hover:scale-110 motion-reduce:transition-none motion-reduce:group-hover:rotate-0 motion-reduce:group-hover:scale-100",
+                popClass: "theme-icon-sun-pop",
+              },
+              {
+                id: "dark",
+                label: tr("Escuro", "Dark"),
+                Icon: Moon,
+                hoverClass:
+                  "transition-transform duration-300 ease-out group-hover:-rotate-12 group-hover:scale-110 motion-reduce:transition-none motion-reduce:group-hover:rotate-0 motion-reduce:group-hover:scale-100",
+                popClass: "theme-icon-moon-pop",
+              },
             ] as const
-          ).map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => onChangeTheme(id)}
-              className={`flex items-center justify-center gap-2.5 p-3.5 rounded-xl border-2 text-sm font-semibold transition cursor-pointer ${
-                theme === id
-                  ? "border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                  : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              {label}
-            </button>
-          ))}
-        </div>
+          ).map(({ id, label, Icon, hoverClass, popClass }) => {
+            const active = theme === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  setThemePopTick((prev) => prev + 1);
+                  onChangeTheme(id);
+                }}
+                className={`group relative z-10 flex items-center justify-center gap-2.5 p-3.5 rounded-xl border-2 text-sm font-semibold transition-colors cursor-pointer ${
+                  active
+                    ? "border-transparent bg-transparent text-emerald-700 dark:text-emerald-300"
+                    : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
+                }`}
+              >
+                <Icon
+                  key={active ? themePopTick : 0}
+                  className={`w-4 h-4 ${
+                    active && themePopTick > 0 ? popClass : hoverClass
+                  }`}
+                  aria-hidden="true"
+                />
+                {label}
+              </button>
+            );
+          })}
+        </SlidingPillTrack>
 
         <div className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -157,7 +239,13 @@ export function SettingsTab({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <SlidingPillTrack
+            role="group"
+            aria-label={tr("Tamanho da Interface", "Interface Size")}
+            selection={uiScale}
+            indicatorClassName="rounded-xl border-2 border-emerald-500 bg-emerald-500/10"
+            className="grid grid-cols-2 sm:grid-cols-4 gap-2.5"
+          >
             {(
               [
                 { id: "compact", label: tr("Compacto", "Compact"), tag: "90%" },
@@ -169,10 +257,11 @@ export function SettingsTab({
               <button
                 key={id}
                 type="button"
+                aria-pressed={uiScale === id}
                 onClick={() => onChangeUiScale(id)}
-                className={`flex flex-col items-center justify-center gap-0.5 py-2.5 px-3 rounded-xl border-2 text-xs font-semibold transition cursor-pointer ${
+                className={`relative z-10 flex flex-col items-center justify-center gap-0.5 py-2.5 px-3 rounded-xl border-2 text-xs font-semibold transition-colors cursor-pointer ${
                   uiScale === id
-                    ? "border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    ? "border-transparent bg-transparent text-emerald-700 dark:text-emerald-300"
                     : "border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700"
                 }`}
               >
@@ -180,7 +269,7 @@ export function SettingsTab({
                 <span className="text-[10px] font-bold opacity-75">{tag}</span>
               </button>
             ))}
-          </div>
+          </SlidingPillTrack>
         </div>
       </section>
 
@@ -216,16 +305,31 @@ export function SettingsTab({
             {tr("Escolher Pasta", "Choose Folder")}
           </button>
 
-          {defaultOutputDir && (
-            <button
-              type="button"
-              onClick={() => onChangeDefaultOutputDir("")}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-              {tr("Usar Automática", "Use Automatic")}
-            </button>
-          )}
+          {(Boolean(defaultOutputDir) || autoDirSpinning) && (() => {
+            const exiting = !defaultOutputDir && autoDirSpinning;
+            return (
+              <button
+                type="button"
+                tabIndex={exiting ? -1 : undefined}
+                aria-hidden={exiting ? true : undefined}
+                onClick={() => {
+                  if (exiting) return;
+                  triggerAutoDirSpin();
+                  onChangeDefaultOutputDir("");
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer ${
+                  exiting ? "pointer-events-none reset-btn-exit" : ""
+                }`}
+              >
+                <RotateCcw
+                  key={autoDirSpinKey}
+                  className={autoDirSpinning ? "w-4 h-4 reset-icon-spin text-emerald-600 dark:text-emerald-400" : "w-4 h-4"}
+                  aria-hidden="true"
+                />
+                {tr("Usar Automática", "Use Automatic")}
+              </button>
+            );
+          })()}
         </div>
       </section>
 

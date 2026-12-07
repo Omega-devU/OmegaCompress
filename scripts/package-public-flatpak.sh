@@ -6,11 +6,12 @@ work="$(realpath "$1")"
 output="$(realpath -m "${2:-$project/github}")"
 app_id=com.omegacompress.public
 triple=x86_64-unknown-linux-gnu
+src="$work/app"
+version="$(sed -nE 's/^[[:space:]]*"version":[[:space:]]*"([^"]+)".*/\1/p' "$src/package.json")"
 build="$(mktemp -d "$work/package.XXXXXX")"
 trap 'rm -rf -- "$build"' EXIT
 flatpak build-init "$build" "$app_id" org.gnome.Sdk//50 org.gnome.Platform//50
 ffmpeg="$work/linux"
-src="$work/app"
 mkdir -p "$src/src-tauri/binaries" "$build/files/lib" "$output"
 
 for tool in ffmpeg ffprobe; do
@@ -57,14 +58,14 @@ for size in 32 128 256; do
     install -Dm644 "$project/src-tauri/icons/$icon" "$build/files/share/icons/hicolor/${size}x${size}/apps/$app_id.png"
 done
 install -Dm644 "$project/github/LICENCAS.md" "$build/files/share/doc/omegacompress/LICENCAS.md"
+printf '%s\n' "$version" > "$build/files/share/doc/omegacompress/BUILD_VERSION"
 
 flatpak build-finish --command=omegacompress \
     --socket=wayland --socket=fallback-x11 --share=ipc --device=dri \
     --filesystem=home --filesystem=/mnt --filesystem=/media --filesystem=/run/media \
     --own-name="$app_id.SingleInstance" "$build"
 flatpak build-export --arch=x86_64 "$work/repo" "$build" stable
-version="$(sed -nE 's/^[[:space:]]*"version":[[:space:]]*"([^"]+)".*/\1/p' "$src/package.json")"
 bundle="OmegaCompress-Public_${version}_x86_64.flatpak"
 flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-    "$work/repo" "$work/$bundle" "$app_id" stable
-cp "$work/$bundle" "$output/$bundle"
+    "$work/repo" "$build/$bundle" "$app_id" stable
+cp "$build/$bundle" "$output/$bundle"

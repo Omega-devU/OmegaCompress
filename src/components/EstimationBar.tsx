@@ -17,6 +17,8 @@ interface EstimationBarProps {
   onCancelSampleEstimate?: () => void;
 }
 
+const ESTIMATE_PAGE_SIZE = 80;
+
 export function EstimationBar({
   estimate,
   loading,
@@ -29,6 +31,7 @@ export function EstimationBar({
 }: EstimationBarProps) {
   const { tr } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(ESTIMATE_PAGE_SIZE);
 
   if (!estimate) return null;
 
@@ -143,9 +146,9 @@ export function EstimationBar({
         </div>
       </div>
 
-      <CollapsibleSection open={expanded}>
+      <CollapsibleSection open={expanded} unmountOnClose>{() => (
         <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 border-t border-slate-100 dark:border-zinc-800 pt-2">
-          {items.map((item) => {
+          {items.slice(0, visibleCount).map((item) => {
             const range = item.min_bytes !== item.max_bytes;
             const noItemSavings = hasNoEstimatedSavings(item.original_bytes, item.min_bytes);
             return (
@@ -183,8 +186,14 @@ export function EstimationBar({
               </div>
             );
           })}
+          {visibleCount < items.length && (
+            <button type="button" onClick={() => setVisibleCount((count) => count + ESTIMATE_PAGE_SIZE)}
+              className="w-full py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:underline">
+              {tr(`Mostrar mais (${items.length - visibleCount} restantes)`, `Show more (${items.length - visibleCount} remaining)`)}
+            </button>
+          )}
         </div>
-      </CollapsibleSection>
+      )}</CollapsibleSection>
     </div>
   );
 }

@@ -1,8 +1,10 @@
 import { defaultPackLevel } from "../utils/media";
 import { type OutputPlanSummary, usesCustomOutput } from "../utils/output";
+import { CollapsibleSection } from "./CollapsibleSection";
 import { PasswordInput } from "./PasswordInput";
 import { PerFileOutputEditorModal } from "./PerFileOutputEditorModal";
 import { ResetButton } from "./ResetButton";
+import { SlidingPillTrack } from "./SlidingPillTrack";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
@@ -21,7 +23,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { useState } from "react";
-import { resolveEffectivePackFormat } from "../api";
+import { MAX_ARCHIVE_VOLUME_MIB, resolveEffectivePackFormat, validArchiveVolumeSize } from "../api";
 import { useI18n } from "../i18n";
 import {
   ArchiveFormat,
@@ -68,6 +70,16 @@ interface OutputTabProps {
   disabled?: boolean;
   error?: string | null;
   onGoToStatus?: () => void;
+  onSetPathsIncluded?: (paths: string[], included: boolean) => void;
+  onRemovePaths?: (paths: string[]) => void;
+  onMultiSelectStateChange?: (active: boolean, selectedPaths: string[]) => void;
+  onRequestConfirm?: (request: {
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    destructive?: boolean;
+    action: () => void;
+  }) => void;
 }
 
 interface ZstdInfo {
@@ -246,6 +258,10 @@ export function OutputTab({
   disabled = false,
   error = null,
   onGoToStatus,
+  onSetPathsIncluded,
+  onRemovePaths,
+  onMultiSelectStateChange,
+  onRequestConfirm,
 }: OutputTabProps) {
   const { lang, tr } = useI18n();
   const isEn = lang === "en";
@@ -283,6 +299,9 @@ export function OutputTab({
       : packConfig.format === "7z" || packConfig.format === "7z_lzma2"
         ? "7z"
         : "zst";
+  const progressiveNeedsCompatiblePack = deleteAfterEach && !wantPack &&
+    (packConfig.encrypt || containerKind === "7z" || outputAdvancedConfig.enabled || packConfig.volumeSizeMiB != null);
+  const volumeSize = packConfig.volumeSizeMiB;
 
   async function handlePickFolder() {
     if (disabled) return;
@@ -297,7 +316,7 @@ export function OutputTab({
   }
 
   function handleContainerSelect(container: ContainerKind) {
-    if (disabled) return;
+    if (disabled || (deleteAfterEach && container === "7z")) return;
     setAutoSwitchedTo7z(false);
     if (container === "zst") {
       onChangePackConfig({
@@ -335,7 +354,7 @@ export function OutputTab({
   }
 
   function handleToggleEncrypt(checked: boolean) {
-    if (disabled) return;
+    if (disabled || deleteAfterEach) return;
     if (checked && effectiveFormat === "zst") {
       setAutoSwitchedTo7z(true);
       onChangePackConfig({
@@ -382,7 +401,7 @@ export function OutputTab({
   return (
     <div className="space-y-4 max-w-6xl mx-auto">
       {disabled && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+        <div className="panel-reveal flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
           <span className="font-medium">
             {tr(
               "Processamento em andamento — opções de saída e empacotamento estão bloqueadas até concluir ou cancelar.",
@@ -402,7 +421,7 @@ export function OutputTab({
       )}
 
       {error && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-sm text-red-700 dark:text-red-300">
+        <div className="panel-reveal flex items-start gap-2.5 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-sm text-red-700 dark:text-red-300">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <span className="font-medium">{error}</span>
         </div>
@@ -458,7 +477,7 @@ export function OutputTab({
 
           <button
             type="button"
-            disabled={disabled}
+            disabled={disabled || progressiveNeedsCompatiblePack}
             onClick={() => onChangeWantPack(true)}
             className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
               wantPack
@@ -480,9 +499,15 @@ export function OutputTab({
             </p>
           </button>
         </div>
+        {progressiveNeedsCompatiblePack && (
+          <p className="text-[11px] text-amber-700 dark:text-amber-300">
+            {tr("Desative Liberar espaço após cada arquivo para usar a configuração atual do pacote.",
+                "Turn off Free space after each file to use the current archive settings.")}
+          </p>
+        )}
 
         {documentCount > 0 && !wantPack && !outputPlan.hasAnyPack && (
-          <div className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <div className="panel-reveal flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300">
             <Info className="w-4 h-4 shrink-0" />
             <span>
               {tr(
@@ -500,7 +525,7 @@ export function OutputTab({
 
       {canCustomize && (
         <section
-          className={`advanced-appear rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-emerald-500 bg-paper dark:bg-zinc-900 p-4 shadow-sm space-y-3 ${
+          className={`advanced-appear advanced-option rounded-2xl border border-slate-200 dark:border-zinc-800 border-l-4 border-l-emerald-500 bg-paper dark:bg-zinc-900 p-4 shadow-sm space-y-3 ${
             disabled ? "opacity-75" : ""
           }`}
         >
@@ -521,25 +546,35 @@ export function OutputTab({
             </HoverTooltip>
           </div>
 
-          <div className="inline-grid grid-cols-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-950/60 p-1 gap-1 w-full sm:w-72">
+          <SlidingPillTrack
+            role="group"
+            aria-label={tr("Organização do pacote", "Archive organization")}
+            selection={String(customOutput)}
+            indicatorClassName={
+              customOutput
+                ? "rounded-lg bg-emerald-600 shadow-xs"
+                : "rounded-lg bg-slate-900 dark:bg-zinc-100 shadow-xs"
+            }
+            className="inline-grid grid-cols-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-950/60 p-1 gap-1 w-full sm:w-72"
+          >
             {[false, true].map((enabled) => {
               const active = customOutput === enabled;
               return (
                 <button
                   key={String(enabled)}
                   type="button"
-                  disabled={disabled}
+                  disabled={disabled || (enabled && deleteAfterEach)}
                   aria-pressed={active}
                   onClick={() => {
                     const nextEnabled = enabled && !customOutput;
                     if (!nextEnabled) setPerFileModalOpen(false);
                     onChangeOutputAdvancedConfig({ ...outputAdvancedConfig, enabled: nextEnabled });
                   }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  className={`relative z-10 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     active
                       ? enabled
-                        ? "bg-emerald-600 text-white shadow-xs"
-                        : "bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-xs"
+                        ? "text-white"
+                        : "text-white dark:text-zinc-900"
                       : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
                   }`}
                 >
@@ -547,10 +582,10 @@ export function OutputTab({
                 </button>
               );
             })}
-          </div>
+          </SlidingPillTrack>
 
           {customOutput && (
-            <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="panel-reveal rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
               <span className="text-xs text-slate-600 dark:text-zinc-300 font-medium">
                 {customSummary}
               </span>
@@ -570,6 +605,55 @@ export function OutputTab({
               </button>
             </div>
           )}
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950/40">
+            <label className="flex w-fit items-center gap-2 font-semibold text-slate-700 dark:text-zinc-200">
+              <input
+                type="checkbox"
+                checked={volumeSize != null}
+                disabled={disabled || deleteAfterEach}
+                aria-describedby={deleteAfterEach ? "archive-volume-locked" : undefined}
+                onChange={(event) => onChangePackConfig({
+                  ...packConfig, volumeSizeMiB: event.target.checked ? 100 : null,
+                })}
+                className="accent-emerald-600 disabled:opacity-50"
+              />
+              {tr("Dividir pacotes em volumes", "Split archives into volumes")}
+            </label>
+            {deleteAfterEach && <p id="archive-volume-locked" className="text-slate-600 dark:text-zinc-400">
+              {tr("Desative Liberar espaço após cada arquivo para dividir o pacote.", "Turn off Free space after each file to split the archive.")}
+            </p>}
+            <CollapsibleSection open={volumeSize != null} unmountOnClose>
+              <div className="space-y-2 pt-0.5">
+                <label className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-zinc-200">
+                  {tr("Tamanho máximo por volume (MiB)", "Maximum size per volume (MiB)")}
+                  <input
+                    type="number"
+                    min={1}
+                    max={MAX_ARCHIVE_VOLUME_MIB}
+                    step={1}
+                    disabled={disabled}
+                    value={volumeSize || ""}
+                    aria-invalid={!validArchiveVolumeSize(volumeSize ?? 100)}
+                    aria-describedby={validArchiveVolumeSize(volumeSize ?? 100) ? "archive-volume-note" : "archive-volume-error archive-volume-note"}
+                    onChange={(event) => onChangePackConfig({ ...packConfig, volumeSizeMiB: Number(event.target.value) })}
+                    className="w-32 rounded-lg border border-slate-300 bg-paper px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+                  />
+                </label>
+                {volumeSize != null && !validArchiveVolumeSize(volumeSize) && (
+                  <p id="archive-volume-error" className="text-red-700 dark:text-red-300">
+                    {tr("Digite um número inteiro de 1 MiB a 1 TiB.", "Enter a whole number between 1 MiB and 1 TiB.")}
+                  </p>
+                )}
+                <p id="archive-volume-note" className="flex items-start gap-1.5 text-amber-800 dark:text-amber-300">
+                  <Info className="size-3.5 shrink-0" aria-hidden="true" />
+                  {tr(
+                    "Para acessar os arquivos, mantenha todas as partes na mesma pasta e abra a primeira (.001). Use a saída personalizada para ajustar o limite de cada pacote.",
+                    "To access the files, keep all parts in the same folder and open the first one (.001). Use custom output to adjust the limit for each archive.",
+                  )}
+                </p>
+              </div>
+            </CollapsibleSection>
+          </div>
         </section>
       )}
 
@@ -689,7 +773,7 @@ export function OutputTab({
         </div>
 
         {destinationKind === "another_folder" && (
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="panel-reveal flex flex-wrap items-center gap-2.5">
             <div title={effectiveTargetDir || undefined} className="flex-1 min-w-[240px] rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3 py-2 text-xs text-slate-700 dark:text-zinc-200 truncate">
               {effectiveTargetDir ||
                 tr(
@@ -710,7 +794,7 @@ export function OutputTab({
         )}
 
         {canDeleteAfterEach && (
-          <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-slate-200 p-3 text-xs dark:border-zinc-800">
+          <label className="advanced-appear advanced-option flex cursor-pointer items-start gap-2 rounded-xl border border-slate-200 p-3 text-xs dark:border-zinc-800">
             <input
               type="checkbox"
               checked={deleteAfterEach}
@@ -720,6 +804,10 @@ export function OutputTab({
             />
             <span>
               <strong className="block">{tr("Liberar espaço após cada arquivo", "Free space after each file")}</strong>
+              <span className="mb-1 block">{tr(
+                "Pode ajudar a comprimir o lote quando o armazenamento já está perto do limite.",
+                "Useful for compressing a batch when storage is nearly full.",
+              )}</span>
               {canUseProgressivePack
                 ? tr("Grava e verifica cada entrada do pacote antes de excluir o original. O pacote pode ser retomado ou finalizado após uma interrupção.",
                      "Writes and verifies each archive entry before deleting its source. The archive can be resumed or finished after an interruption.")
@@ -728,9 +816,15 @@ export function OutputTab({
             </span>
           </label>
         )}
+        {!canDeleteAfterEach && packConfig.mode === "advanced" && destinationKind === "replace_originals" && wantPack && (
+          <p className="advanced-appear advanced-option text-[11px] text-slate-600 dark:text-zinc-400">
+            {tr("Para liberar espaço após cada arquivo, use arquivos separados ou um único ZIP/TAR.ZST sem senha e sem volumes.",
+                "To free space after each file, use loose files or a single ZIP/TAR.ZST archive without a password or volumes.")}
+          </p>
+        )}
 
         {destinationKind === "replace_originals" && (
-          <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300">
+          <div className="panel-reveal flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300">
             <Info className="w-4 h-4 shrink-0" />
             <span>
               {deleteAfterEach
@@ -761,10 +855,15 @@ export function OutputTab({
                   : tr("Configurações do Pacote", "Archive Settings")}
               </h2>
               <ModeBadge mode={packConfig.mode} />
-              {onResetPack && <ResetButton onClick={() => {
-                setAutoSwitchedTo7z(false);
-                onResetPack();
-              }} disabled={disabled} />}
+              <ResetButton
+                visible={Boolean(onResetPack)}
+                onClick={() => {
+                  if (!onResetPack) return;
+                  setAutoSwitchedTo7z(false);
+                  onResetPack();
+                }}
+                disabled={disabled}
+              />
             </div>
 
             {hasMainPack && (
@@ -877,12 +976,15 @@ export function OutputTab({
                         <Info className="w-3.5 h-3.5 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-help shrink-0" />
                       </HoverTooltip>
                     </span>
-                    <span className="inline-flex items-center gap-1 font-medium">
-                      <Cpu className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                      {threadThresholds.recommended}/{systemThreads} threads
-                    </span>
                   </div>
                 </div>
+              )}
+              {packConfig.mode === "basic" && (
+                <p className="flex items-center gap-1.5 px-1 text-[11px] text-slate-600 dark:text-zinc-400">
+                  <Cpu className="size-3.5 shrink-0 text-emerald-500" aria-hidden="true" />
+                  {tr("Threads automáticas do empacotamento", "Automatic archiving threads")}
+                  <span className="font-semibold tabular-nums">{threadThresholds.recommended}/{systemThreads}</span>
+                </p>
               )}
             </div>
 
@@ -896,7 +998,8 @@ export function OutputTab({
                 >
                   <input
                     type="checkbox"
-                    disabled={disabled}
+                    disabled={disabled || deleteAfterEach}
+                    aria-describedby={deleteAfterEach ? "progressive-password-reason" : undefined}
                     checked={packConfig.encrypt}
                     onChange={(e) => handleToggleEncrypt(e.target.checked)}
                     className="w-4 h-4 accent-violet-500 cursor-pointer disabled:cursor-not-allowed"
@@ -909,6 +1012,12 @@ export function OutputTab({
                   AES-256
                 </span>
               </div>
+              {deleteAfterEach && (
+                <p id="progressive-password-reason" className="text-[11px] text-amber-700 dark:text-amber-300">
+                  {tr("Desative Liberar espaço após cada arquivo para usar senha. A gravação progressiva exige um pacote sem criptografia.",
+                      "Turn off Free space after each file to use a password. Progressive writing requires an unencrypted archive.")}
+                </p>
+              )}
 
               {autoSwitchedTo7z && packConfig.encrypt && !packConfig.useZipCompat && (
                 <div className="flex items-center gap-2 rounded-lg border border-violet-500/30 bg-violet-500/10 px-2.5 py-1.5 text-[11px] text-violet-800 dark:text-violet-300">
@@ -980,7 +1089,7 @@ export function OutputTab({
           </div>
 
           {packConfig.mode !== "basic" && (
-            <div className="advanced-appear space-y-4 pt-1 border-t border-slate-200/70 dark:border-zinc-800/80">
+            <div className="advanced-appear advanced-option space-y-4 pt-1 border-t border-slate-200/70 dark:border-zinc-800/80">
               {/* 1) Formato do Pacote */}
               <div className="space-y-2 rounded-xl border border-slate-200/80 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-zinc-950/40 p-4">
                 <span className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-200 border-l-2 border-violet-500 pl-2">
@@ -1008,7 +1117,7 @@ export function OutputTab({
 
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={disabled || deleteAfterEach}
                     onClick={() => handleContainerSelect("7z")}
                     className={`text-left p-3.5 rounded-xl border-2 transition cursor-pointer disabled:cursor-not-allowed ${
                       containerKind === "7z"
@@ -1018,7 +1127,10 @@ export function OutputTab({
                   >
                     <div className="font-bold text-sm">.7z</div>
                     <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                      {tr(
+                      {deleteAfterEach ? tr(
+                        "Desative Liberar espaço após cada arquivo para usar .7z. A gravação progressiva está disponível em ZIP e TAR.ZST.",
+                        "Turn off Free space after each file to use .7z. Progressive writing is available for ZIP and TAR.ZST.",
+                      ) : tr(
                         "Contêiner 7-Zip · Suporta senha AES-256",
                         "7-Zip container · Supports AES-256 password",
                       )}
@@ -1236,7 +1348,7 @@ export function OutputTab({
                                     onChangePackConfig({ ...packConfig, level: m.val })
                                   }
                                   style={{ left: `${pct}%` }}
-                                  className={`absolute top-0 ${translate} whitespace-nowrap cursor-pointer disabled:cursor-not-allowed hover:text-emerald-600 dark:hover:text-emerald-400 ${
+                                  className={`absolute top-0 ${translate} whitespace-nowrap px-1.5 py-0.5 rounded cursor-pointer disabled:cursor-not-allowed hover:text-emerald-600 dark:hover:text-emerald-400 ${
                                     m.highlight
                                       ? "font-bold text-emerald-600 dark:text-emerald-400"
                                       : ""
@@ -1249,13 +1361,12 @@ export function OutputTab({
                           </div>
                         </div>
                         <span className="inline-flex w-5 h-5 shrink-0 items-center justify-center mt-0.5">
-                          {packConfig.level !== 7 && (
-                            <ResetButton
-                              small
-                              disabled={disabled}
-                              onClick={() => onChangePackConfig({ ...packConfig, level: 7 })}
-                            />
-                          )}
+                          <ResetButton
+                            visible={packConfig.level !== 7}
+                            small
+                            disabled={disabled}
+                            onClick={() => onChangePackConfig({ ...packConfig, level: 7 })}
+                          />
                         </span>
                       </div>
                     </div>
@@ -1339,13 +1450,12 @@ export function OutputTab({
                         className="flex-1 min-w-0 accent-emerald-500 cursor-pointer disabled:cursor-not-allowed"
                       />
                       <span className="inline-flex w-5 shrink-0">
-                        {packConfig.level !== 5 && (
-                          <ResetButton
-                            small
-                            disabled={disabled}
-                            onClick={() => onChangePackConfig({ ...packConfig, level: 5 })}
-                          />
-                        )}
+                        <ResetButton
+                          visible={packConfig.level !== 5}
+                          small
+                          disabled={disabled}
+                          onClick={() => onChangePackConfig({ ...packConfig, level: 5 })}
+                        />
                       </span>
                     </div>
                     <div className="flex justify-between text-xs text-slate-500 dark:text-zinc-400">
@@ -1499,13 +1609,12 @@ export function OutputTab({
                         <Plus className="w-3.5 h-3.5" />
                       </button>
                       <span className="inline-flex w-5 shrink-0">
-                        {packConfig.threads != null && (
-                          <ResetButton
-                            small
-                            disabled={disabled}
-                            onClick={() => onChangePackConfig({ ...packConfig, threads: null })}
-                          />
-                        )}
+                        <ResetButton
+                          visible={packConfig.threads != null}
+                          small
+                          disabled={disabled}
+                          onClick={() => onChangePackConfig({ ...packConfig, threads: null })}
+                        />
                       </span>
                     </div>
 
@@ -1579,6 +1688,10 @@ export function OutputTab({
           onChange={onChangeOutputAdvancedConfig}
           plan={outputPlan}
           disabled={disabled}
+          onSetPathsIncluded={onSetPathsIncluded}
+          onRemovePaths={onRemovePaths}
+          onMultiSelectStateChange={onMultiSelectStateChange}
+          onRequestConfirm={onRequestConfirm}
         />
       )}
     </div>

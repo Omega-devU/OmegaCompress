@@ -85,10 +85,10 @@ $Manifest = @{
         File    = '7z26.05-zstd-x64.exe'
     }
     FFmpeg = @{
-        Version = '9.0.2-full_build'
-        Url     = 'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z'
-        Sha256  = 'f0e46253c70dfe902bac915dfb4224f0cf1b7c6eeab9da2ccc9a5581f9a71b13'
-        File    = 'ffmpeg-9.0.2-full_build.7z'
+        Version = '9.1-full_build'
+        Url     = 'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build.7z'
+        Sha256  = '1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16'
+        File    = 'ffmpeg-9.1-full_build.7z'
     }
     LibAvif = @{
         Version = 'v1.4.2'
@@ -131,7 +131,7 @@ try {
 
     $ffExtract = Join-Path $ExtractDir 'ffmpeg'
     New-Item -ItemType Directory -Force -Path $ffExtract | Out-Null
-    & (Join-Path $z7Extract '7z.exe') e -y "-o$ffExtract" $ffArchive 'ffmpeg-9.0.2-full_build\bin\ffmpeg.exe' 'ffmpeg-9.0.2-full_build\bin\ffprobe.exe' | Out-Null
+    & (Join-Path $z7Extract '7z.exe') e -y "-o$ffExtract" $ffArchive 'ffmpeg-9.1-full_build\bin\ffmpeg.exe' 'ffmpeg-9.1-full_build\bin\ffprobe.exe' | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "7z.exe failed extracting ffmpeg/ffprobe from $ffArchive (exit $LASTEXITCODE)"
     }

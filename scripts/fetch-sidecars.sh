@@ -143,12 +143,12 @@ install_bin() {
 }
 
 # Pinned versions and SHA-256 checksums
-BTBN_TAG="autobuild-2026-11-12-15-40"
-BTBN_VER="N-128837-g986bab2b47"
-FFMPEG_LINUX_X64_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/${BTBN_TAG}/ffmpeg-${BTBN_VER}-linux64-gpl.tar.xz"
-FFMPEG_LINUX_X64_SHA="cdc091947ffb8b3790747b036db8d40405dc10262df7f86346261efccf873eee"
-FFMPEG_LINUX_ARM64_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/${BTBN_TAG}/ffmpeg-${BTBN_VER}-linuxarm64-gpl.tar.xz"
-FFMPEG_LINUX_ARM64_SHA="a6c9cd190fcbb2f82941b12e22d64beeb2b575cf51a617195ef2e75271e2b476"
+BTBN_TAG="autobuild-2026-12-06-12-40"
+BTBN_VER="N-129609-g8538c65284"
+FFMPEG_LINUX_X64_URL="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${BTBN_TAG}/ffmpeg-${BTBN_VER}-linux64-gpl.tar.xz"
+FFMPEG_LINUX_X64_SHA="df9611503f16025cde5faca5dd262fa7e89757756925d50ba2a5980efe5ce639"
+FFMPEG_LINUX_ARM64_URL="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${BTBN_TAG}/ffmpeg-${BTBN_VER}-linuxarm64-gpl.tar.xz"
+FFMPEG_LINUX_ARM64_SHA="826049961304beb5ab61ee51b362f8dcf72ea9e783b81efcc051fa8330a6ed70"
 
 FFMPEG_MAC_X64_URL="https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip"
 FFMPEG_MAC_X64_SHA="7c6b4125b191cbf773832dc51f424cf2b6bb7da43007d1e066f95909e47cacd4"

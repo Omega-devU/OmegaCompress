@@ -1,6 +1,13 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+button,
+[role="button"],
+[role="switch"],
+label:has(input:is([type="checkbox"], [type="radio"])) {
+  user-select: none;
+}
+
 html:not(:has(.app-workspace)) {
   scrollbar-gutter: stable both-edges;
 }
@@ -18,13 +25,21 @@ html:not(:has(.app-workspace)) {
 
 @media (prefers-reduced-motion: no-preference) {
   .advanced-appear {
-    animation: advanced-appear 120ms ease-out;
+    animation: advanced-appear 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   @keyframes advanced-appear {
-    from {
-      opacity: 0;
-    }
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  main[data-mode-exit="true"] .advanced-option {
+    animation: advanced-disappear 170ms cubic-bezier(0.4, 0, 1, 1) both;
+  }
+
+  @keyframes advanced-disappear {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translateY(-6px); }
   }
 
   .vbr-stepper:not(:focus-within) button:enabled .vbr-stepper-chevron {
@@ -35,6 +50,354 @@ html:not(:has(.app-workspace)) {
     50% {
       opacity: 0.55;
     }
+  }
+
+  .omega-logo-orbit {
+    background: conic-gradient(from 0deg, transparent 0deg, transparent 210deg, rgba(0, 194, 158, 0.35) 260deg, #00c29e 305deg, #53f5d4 338deg, #c8fff2 354deg, transparent 360deg);
+    animation: omega-orbit 1.45s linear infinite;
+    will-change: transform;
+  }
+
+  @keyframes omega-orbit {
+    from {
+      transform: translate(-50%, -50%) rotate(0deg);
+    }
+    to {
+      transform: translate(-50%, -50%) rotate(360deg);
+    }
+  }
+
+  .omega-logo-glow {
+    background: radial-gradient(circle, rgba(0, 194, 158, 0.32) 0%, rgba(0, 194, 158, 0.12) 55%, transparent 75%);
+    filter: blur(8px);
+    animation: omega-logo-glow-pulse 1.8s ease-in-out infinite;
+  }
+
+  @keyframes omega-logo-glow-pulse {
+    0%, 100% {
+      opacity: 0.45;
+      transform: scale(0.98);
+    }
+    50% {
+      opacity: 0.9;
+      transform: scale(1.03);
+    }
+  }
+
+  .omega-logo-breathe {
+    animation: omega-logo-breathe 1.8s ease-in-out infinite;
+  }
+
+  @keyframes omega-logo-breathe {
+    0%, 100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.84;
+    }
+  }
+
+  .reset-icon-spin {
+    animation: reset-ccw-spin 420ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform-origin: center;
+  }
+
+  @keyframes reset-ccw-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(-360deg);
+    }
+  }
+
+  .reset-btn-exit {
+    animation: reset-btn-exit 420ms ease-out forwards;
+  }
+
+  @keyframes reset-btn-exit {
+    0%, 65% {
+      opacity: 1;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+
+  dialog[open]::backdrop {
+    animation: modal-backdrop-in 180ms ease-out both;
+  }
+
+  @keyframes modal-backdrop-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .modal-panel-in {
+    animation: modal-panel-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  @keyframes modal-panel-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.975);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  .context-menu-in {
+    animation: context-menu-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    transform-origin: top left;
+  }
+
+  @keyframes context-menu-in {
+    from {
+      opacity: 0;
+      transform: scale(0.95) translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .bulk-bar-enter {
+    animation: bulk-bar-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  @keyframes bulk-bar-enter {
+    from {
+      opacity: 0;
+      transform: translateY(-6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .file-row-removing {
+    animation: file-row-removing 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
+    pointer-events: none;
+  }
+
+  @keyframes file-row-removing {
+    from {
+      opacity: 1;
+      transform: translateX(0) scaleY(1);
+    }
+    to {
+      opacity: 0;
+      transform: translateX(18px) scaleY(0.92);
+    }
+  }
+
+  .checkbox-pop:checked {
+    animation: checkbox-pop 160ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  @keyframes checkbox-pop {
+    0% {
+      transform: scale(0.85);
+    }
+    60% {
+      transform: scale(1.15);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  .tooltip-enter {
+    animation: tooltip-enter 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  @keyframes tooltip-enter {
+    from {
+      opacity: 0;
+      transform: translateY(3px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .panel-reveal {
+    animation: panel-reveal 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  @keyframes panel-reveal {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .segmented-indicator {
+    transition:
+      transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms ease-out,
+      border-color 180ms ease-out;
+  }
+
+  html[data-theme-vt="fade"] {
+    view-transition-name: root;
+  }
+
+  html[data-theme-vt="fade"]::view-transition-old(root) {
+    animation: theme-fade-out 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  html[data-theme-vt="fade"]::view-transition-new(root) {
+    animation: theme-fade-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  @keyframes theme-fade-out {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+
+  @keyframes theme-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .theme-icon-sun-pop {
+    animation: theme-icon-sun-pop 420ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform-origin: center;
+  }
+
+  @keyframes theme-icon-sun-pop {
+    0% {
+      transform: rotate(0deg) scale(1);
+    }
+    45% {
+      transform: rotate(55deg) scale(1.16);
+    }
+    100% {
+      transform: rotate(90deg) scale(1);
+    }
+  }
+
+  .theme-icon-moon-pop {
+    animation: theme-icon-moon-pop 420ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform-origin: center;
+  }
+
+  @keyframes theme-icon-moon-pop {
+    0% {
+      transform: rotate(0deg) scale(1);
+    }
+    35% {
+      transform: rotate(-24deg) scale(1.12);
+    }
+    72% {
+      transform: rotate(8deg) scale(1.03);
+    }
+    100% {
+      transform: rotate(0deg) scale(1);
+    }
+  }
+
+  .theme-icon-system-pop {
+    animation: theme-icon-system-pop 360ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform-origin: center;
+  }
+
+  @keyframes theme-icon-system-pop {
+    0% {
+      transform: scale(1);
+    }
+    35% {
+      transform: scale(0.88);
+    }
+    70% {
+      transform: scale(1.1);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  .refresh-icon-spin {
+    animation: refresh-icon-spin 500ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform-origin: center;
+  }
+
+  @keyframes refresh-icon-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .omega-logo-orbit {
+    display: none;
+  }
+
+  .omega-logo-shell-loading {
+    background-color: var(--color-emerald-500);
+    box-shadow: 0 0 12px rgba(0, 194, 158, 0.45);
+  }
+
+  .omega-logo-glow {
+    opacity: 0.4;
+    background: radial-gradient(circle, rgba(0, 194, 158, 0.25) 0%, transparent 70%);
+    filter: blur(6px);
+    animation: none;
+  }
+
+  .omega-logo-breathe,
+  .reset-icon-spin,
+  .reset-btn-exit,
+  dialog[open]::backdrop,
+  .modal-panel-in,
+  .context-menu-in,
+  .bulk-bar-enter,
+  .file-row-removing,
+  .checkbox-pop:checked,
+  .tab-footer,
+  .tab-footer-action,
+  .tab-content,
+  .advanced-appear,
+  main[data-mode-exit="true"] .advanced-option,
+  .tooltip-enter,
+  .panel-reveal,
+  .theme-icon-sun-pop,
+  .theme-icon-moon-pop,
+  .theme-icon-system-pop,
+  .refresh-icon-spin {
+    animation: none;
+  }
+
+  .segmented-indicator {
+    transition: none;
   }
 }
 
@@ -162,13 +525,103 @@ select:focus-visible,
     transform: translateY(var(--picker-shift, -0.35rem)) scaleY(0.96);
     transition: opacity 150ms ease-out, transform 150ms ease-out, display 150ms allow-discrete, overlay 150ms allow-discrete;
   }
+  select[data-drop-up="true"]::picker(select) {
+    transform-origin: bottom center;
+    transform: translateY(0.45rem) scaleY(0.94);
+  }
   .dark select::picker(select) { background: var(--color-zinc-900); border-color: var(--color-zinc-700); }
   select:open::picker(select) { opacity: 1; transform: translateY(0) scaleY(1); }
+  select[data-drop-up="true"]:open::picker(select) {
+    opacity: 1;
+    transform-origin: bottom center;
+    transform: translateY(0) scaleY(1);
+  }
   @starting-style {
     select:open::picker(select) { opacity: 0; transform: translateY(var(--picker-shift, -0.35rem)) scaleY(0.96); }
+    select[data-drop-up="true"]:open::picker(select) {
+      opacity: 0;
+      transform-origin: bottom center;
+      transform: translateY(0.45rem) scaleY(0.94);
+    }
   }
   select option { padding: .35rem .55rem; }
   @media (prefers-reduced-motion: reduce) {
     select::picker(select) { transition: none; }
+  }
+}
+
+.mode-selection-base,
+.mode-selection-color { opacity: 0; }
+.mode-selection-base[data-active="true"],
+.mode-selection-color[data-active="true"] { opacity: 1; }
+
+:root {
+  view-transition-name: none;
+}
+
+.tab-selection-outgoing { display: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition { pointer-events: none; }
+
+  :is(.tab-content, .tab-footer) { --tab-duration: 300ms; }
+  :is(.tab-content, .tab-footer)[data-rapid="true"] { --tab-duration: 120ms; }
+  .tab-selection-indicator {
+    --indicator-duration: 240ms;
+    transition: transform var(--indicator-duration) cubic-bezier(0.22, 1, 0.36, 1), width var(--indicator-duration) cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .tab-navigation[data-rapid="true"] .tab-selection-indicator { --indicator-duration: 100ms; }
+  .tab-navigation[data-transition="group"] { --indicator-fade-duration: 320ms; }
+  .tab-navigation[data-transition="group"][data-rapid="true"] { --indicator-fade-duration: 150ms; }
+  .tab-navigation[data-transition="group"] .tab-selection-indicator { transition: none; }
+  .tab-navigation[data-transition="group"] .tab-selection-surface {
+    animation: tab-selection-fade-in var(--indicator-fade-duration) ease-in-out both;
+  }
+  .tab-selection-outgoing { display: block; }
+  .tab-selection-outgoing > span {
+    animation: tab-selection-fade-out var(--indicator-fade-duration) ease-in-out both;
+  }
+  @keyframes tab-selection-fade-in {
+    0%, 24% { opacity: 0; }
+    100% { opacity: 1; }
+  }
+  @keyframes tab-selection-fade-out {
+    0% { opacity: 1; }
+    62%, 100% { opacity: 0; }
+  }
+  .entry-sort-indicator { transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), width 200ms cubic-bezier(0.22, 1, 0.36, 1); }
+  :is(.mode-selection-indicator, .media-operation-indicator) {
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), width 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  :is(.mode-selection-base, .mode-selection-color) { transition: opacity 180ms ease-out; }
+  .tab-content { --tab-shift: 14px; }
+  .tab-content[data-direction="left"] { --tab-shift: -14px; }
+  .tab-content[data-transition="slide"] {
+    animation: tab-content-slide var(--tab-duration) cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .tab-content[data-transition="group"] {
+    animation: tab-content-group var(--tab-duration) cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @keyframes tab-content-slide {
+    from { opacity: 0; transform: translateX(var(--tab-shift)); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  @keyframes tab-content-group {
+    from { opacity: 0; transform: translateY(8px) scale(0.99); }
+    to { opacity: 1; transform: none; }
+  }
+  .tab-footer {
+    animation: tab-footer-shell-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  @keyframes tab-footer-shell-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+  .tab-footer-action {
+    animation: tab-footer-in var(--tab-duration) cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  @keyframes tab-footer-in {
+    from { opacity: 0; transform: translateY(3px); }
+    to { opacity: 1; transform: none; }
   }
 }

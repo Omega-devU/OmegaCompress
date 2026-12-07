@@ -1,39 +1,29 @@
-import { readStartupSettings, writeStartupSettings } from "./utils/startupSettings";
-import {
-  batchRepresentativeVideoLongSide,
-  defaultCrf,
-  defaultPackLevel,
-  effectiveVideoLongSide,
-  estimateFinalOutputRange,
-  isImageConvertibleForConfig,
-  mediaAction,
-  probeMediaDimensions,
-  probeVideoFps,
-  type SampledArchiveRatioEntry,
-} from "./utils/media";
-import { buildCustomPackConfig, defaultOutputAdvancedConfig, summarizeOutputPlan } from "./utils/output";
+import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   ArrowRight,
-  BarChart3,
   CheckCircle2,
-  Film,
   FlaskConical,
   FolderInput,
   FolderOpen,
-  Info,
-  PackageOpen,
+  Loader2,
   Play,
-  Save,
-  Settings,
+  RotateCcw,
+  Square,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
 import {
   appendFrontendErrorLog,
+  appendProgressiveZip,
+  beginProgressiveZip,
+  cancelFileProbe,
   cancelMediaBatch,
   cancelSampleEstimate,
   cleanupMediaTemps,
@@ -41,13 +31,10 @@ import {
   detectGpu,
   estimateBatch,
   finalizeBatchOutput,
-  appendProgressiveZip,
-  beginProgressiveZip,
   finishProgressiveZip,
-  getProgressiveZip,
-  resumeProgressiveZip,
-  type PendingProgressiveZip,
   forceCloseMainWindow,
+  getDefaultBrowseDir,
+  getProgressiveZip,
   getSystemThreads,
   matchingGpuEncoders,
   onArchiveProgress,
@@ -59,30 +46,21 @@ import {
   optimizeMediaBatch,
   permanentlyDeleteRecoverableOriginals,
   prepareMediaEstimate,
+  previewArchiveName,
   probeFile,
-  cancelFileProbe,
+  resolveEffectivePackFormat,
+  resumeProgressiveZip,
+  revealWindow,
   sampleArchiveEstimate,
   sampleEstimateBatch,
   sampleEstimateSingle,
   snapshotBatchSources,
-  verifyOutputMetadata,
-  previewArchiveName,
-  type ArchiveGroupFinalizeSpec,
-  type SkippedInput,
-  resolveEffectivePackFormat,
-  revealWindow,
   takeStartupCliPaths,
+  verifyOutputMetadata,
+  type ArchiveGroupFinalizeSpec,
+  type PendingProgressiveZip,
+  type SkippedInput,
 } from "./api";
-import { AboutTab } from "./components/AboutTab";
-import { EntryTab } from "./components/EntryTab";
-import { HoverTooltip } from "./components/HoverTooltip";
-import { LossyWarningModal } from "./components/LossyWarningModal";
-import { MediaTab } from "./components/MediaTab";
-import { ModeSwitch } from "./components/ModeSwitch";
-import { OutputTab } from "./components/OutputTab";
-import { SettingsTab, type UiScaleMode } from "./components/SettingsTab";
-import { StatusTab } from "./components/StatusTab";
-import { Modal } from "./components/Modal";
 import { useI18n } from "./i18n";
 import {
   AppTab,
@@ -101,6 +79,28 @@ import {
   PermanentDeleteRequestItem,
   ThemeMode,
 } from "./types";
+
+import { AboutTab } from "./components/AboutTab";
+import { EntryTab } from "./components/EntryTab";
+import { HoverTooltip } from "./components/HoverTooltip";
+import { HEADER_ACTION_HOVER_DELAY_MS, HeaderActionIcon } from "./components/HeaderActionIcon";
+import { LossyWarningModal } from "./components/LossyWarningModal";
+import { MediaTab } from "./components/MediaTab";
+import { Modal } from "./components/Modal";
+import { ModeSwitch } from "./components/ModeSwitch";
+import { OutputTab } from "./components/OutputTab";
+import { SettingsTab, type UiScaleMode } from "./components/SettingsTab";
+import { StatusTab } from "./components/StatusTab";
+import { TAB_ICON_HOVER_DELAY_MS, TabNavIcon } from "./components/TabNavIcon";
+
+import {
+  defaultEntryTabViewState,
+  defaultMediaTabViewState,
+  defaultStatusTabViewState,
+  EntryTabViewState,
+  MediaTabViewState,
+  StatusTabViewState,
+} from "./utils/entryGroups";
 import {
   computeEtaSeconds,
   computeWeightedProgress,
@@ -108,25 +108,49 @@ import {
   estimateMediaItemWeight,
   EtaTracker,
   recordProgressSample,
+  type ImageWeightContext,
+  type VideoWeightContext,
 } from "./utils/eta";
 import {
   classifyByExtension,
   formatBytes,
   formatPercentSaved,
-  hasNoEstimatedSavings,
   getBasename,
   getExtension,
   getParentDir,
+  hasNoEstimatedSavings,
   isArchivePath,
   joinPath,
 } from "./utils/format";
+import {
+  batchRepresentativeVideoLongSide,
+  defaultCrf,
+  defaultPackLevel,
+  effectiveVideoLongSide,
+  estimateFinalOutputRange,
+  isAnimatedImageItem,
+  isImageConvertibleForConfig,
+  mediaAction,
+  primaryVideoStream,
+  probeMediaDimensions,
+  probeVideoFps,
+  type SampledArchiveRatioEntry,
+} from "./utils/media";
+import { resetModalScrollMemory } from "./utils/modalScrollMemory";
+import { buildCustomPackConfig, defaultOutputAdvancedConfig, summarizeOutputPlan } from "./utils/output";
+import { detectProgramFolders } from "./utils/programFolder";
+import { installScrollbarDoubleClickJump } from "./utils/scrollbarJump";
+import { readStartupSettings, writeStartupSettings } from "./utils/startupSettings";
+import { useSlidingIndicator } from "./utils/useSlidingIndicator";
 
 const LOSSY_WARNING_STORAGE_KEY = "omegacompress_hide_lossy_warning";
 const THEME_STORAGE_KEY = "omegacompress_theme";
 const DEFAULT_DIR_STORAGE_KEY = "omegacompress_default_output_dir";
 const NO_GPU_ENCODERS: string[] = [];
 const GPU_TIP_STORAGE_KEY = "omegacompress_hide_hevc_gpu_tip";
+const APP_TAB_ORDER: readonly AppTab[] = ["entry", "media", "output", "status", "settings", "about"];
 const GIF_TIP_STORAGE_KEY = "omegacompress_hide_gif_avif_tip";
+const IMAGE_DENOISE_TIP_STORAGE_KEY = "omegacompress_hide_image_denoise_tip";
 const START_ADVANCED_STORAGE_KEY = "omegacompress_start_advanced";
 const MEDIA_SECTIONS = ["image", "video", "audio"] as const;
 type MediaSection = (typeof MEDIA_SECTIONS)[number];
@@ -177,6 +201,12 @@ function parseCommandError(err: unknown): { code: string | null; message: string
   return { code: null, message: String(err) };
 }
 
+function isTempDirectoryPath(path: string): boolean {
+  return /(^|[\\/])(appdata[\\/]local[\\/]temp|temp[\\/]omega[^\\/]*|tmp|var[\\/]tmp)([\\/]|$)/i.test(
+    path.trim(),
+  );
+}
+
 function emptyMetadataOverrides() {
   return {
     title: "",
@@ -212,7 +242,9 @@ function predictSingleFileInnerExt(file: InputFileItem, cfg: MediaConfig): strin
   if (!vid.enabled) return origExt;
   const rawContainer = cfg.mode === "advanced" ? (vid.outputContainer ?? "auto") : "auto";
   const resolvedContainer =
-    rawContainer === "webm" && vid.codecFamily === "hevc" ? "mkv" : rawContainer;
+    rawContainer === "webm" && (vid.codecFamily === "hevc" || vid.codecFamily === "h264")
+      ? "mkv"
+      : rawContainer;
   if (resolvedContainer !== "auto") return resolvedContainer;
 
   const hasBitmapOrAttachment = file.probe.streams.some((s) => {
@@ -261,7 +293,7 @@ function defaultMediaConfig(gpuEncoders: string[]): MediaConfig {
       crfValue: defaultCrf(initialCodec, initialUsingGpu),
       vbrKbps: 2000,
       adaptiveEffort: 50,
-      preset: 7,
+      preset: !initialUsingGpu && initialCodec === "av1" ? 6 : 7,
       maxFps: null,
       denoise: false,
       stripMetadata: false,
@@ -284,6 +316,8 @@ function defaultMediaConfig(gpuEncoders: string[]): MediaConfig {
       tier: "medium",
       scaleMode: "Original",
       quality: 78,
+      speed: 6,
+      denoise: "off",
       avifLossless: false,
       keepOptimizedFormats: true,
       useLegacyWebp: false,
@@ -307,9 +341,62 @@ function defaultArchiveConfig(): ArchivePackConfig {
   };
 }
 
+const UI_SCALE_PX: Record<UiScaleMode, string> = {
+  compact: "14.4px",
+  default: "16px",
+  large: "17.6px",
+  xlarge: "19.2px",
+};
+
+function applyUiScaleRoot(scale: UiScaleMode) {
+  localStorage.setItem("omega_ui_scale", scale);
+  document.documentElement.style.fontSize = UI_SCALE_PX[scale] ?? "16px";
+}
+
 export function App() {
   const { lang, setLang, tr } = useI18n();
-  const [activeTab, setActiveTab] = useState<AppTab>("entry");
+  const [tabView, setTabView] = useState({
+    id: "entry" as AppTab, direction: "right", motion: "initial", rapid: false,
+    outgoingIndicator: null as CSSProperties | null,
+  });
+  const activeTab = tabView.id;
+  const { ref: tabNavRef, style: tabIndicator } = useSlidingIndicator<HTMLElement>(
+    activeTab, 'button[aria-current="page"]',
+  );
+  const lastNavigation = useRef<{ id: AppTab; at: number }>({ id: "entry", at: -Infinity });
+  const setActiveTab = useCallback((id: AppTab) => {
+    const previous = lastNavigation.current;
+    if (id === previous.id) return;
+    const from = APP_TAB_ORDER.indexOf(previous.id);
+    const to = APP_TAB_ORDER.indexOf(id);
+    const now = performance.now();
+    const crossGroup = (from < 4) !== (to < 4);
+    const direction = to < from ? "left" : "right";
+    const motion = crossGroup ? "group" : "slide";
+    const rapid = now - previous.at < 200;
+    const indicator = crossGroup ? tabNavRef.current?.querySelector(".tab-selection-indicator") : null;
+    const surface = indicator?.firstElementChild;
+    let outgoingIndicator: CSSProperties | null = null;
+    if (indicator && surface) {
+      const { width, height, transform } = getComputedStyle(indicator);
+      outgoingIndicator = { width, height, transform, opacity: getComputedStyle(surface).opacity };
+    }
+    lastNavigation.current = { id, at: now };
+
+    // Animate the live tab so its controls remain hit-testable during navigation.
+    setTabView({ id, direction, motion, rapid, outgoingIndicator });
+  }, [tabNavRef]);
+  const [entryViewState, setEntryViewState] = useState<EntryTabViewState>(defaultEntryTabViewState);
+  const entryViewStateRef = useRef(entryViewState);
+  entryViewStateRef.current = entryViewState;
+  const modalMultiSelectRef = useRef<
+    Record<"media-modal" | "output-modal", { active: boolean; selectedPaths: string[] }>
+  >({
+    "media-modal": { active: false, selectedPaths: [] },
+    "output-modal": { active: false, selectedPaths: [] },
+  });
+  const [mediaViewState, setMediaViewState] = useState<MediaTabViewState>(defaultMediaTabViewState);
+  const [statusViewState, setStatusViewState] = useState<StatusTabViewState>(defaultStatusTabViewState);
 
   // Preferences
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -317,6 +404,7 @@ export function App() {
     if (saved === "light" || saved === "dark" || saved === "system") return saved;
     return "system";
   });
+  const themeMountedRef = useRef(false);
   const [uiScale, setUiScale] = useState<UiScaleMode>(() => {
     const saved = localStorage.getItem("omega_ui_scale");
     if (saved === "compact" || saved === "default" || saved === "large" || saved === "xlarge") {
@@ -324,9 +412,20 @@ export function App() {
     }
     return "default";
   });
-  const [defaultOutputDir, setDefaultOutputDir] = useState<string>(
-    () => localStorage.getItem(DEFAULT_DIR_STORAGE_KEY) ?? "",
-  );
+  const [defaultOutputDir, setDefaultOutputDir] = useState<string>(() => {
+    const saved = localStorage.getItem(DEFAULT_DIR_STORAGE_KEY) ?? "";
+    return saved && !isTempDirectoryPath(saved) ? saved : "";
+  });
+  const [fallbackBrowseDir, setFallbackBrowseDir] = useState<string>("");
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    path: string;
+    targetPaths: string[];
+    multiSelectActive: boolean;
+    scope: string | null;
+    container: HTMLElement;
+  } | null>(null);
   const [hideLossyWarning, setHideLossyWarning] = useState<boolean>(
     () => localStorage.getItem(LOSSY_WARNING_STORAGE_KEY) === "1",
   );
@@ -335,6 +434,9 @@ export function App() {
   );
   const [hideGifTip, setHideGifTip] = useState(
     () => localStorage.getItem(GIF_TIP_STORAGE_KEY) === "1",
+  );
+  const [hideImageDenoiseTip, setHideImageDenoiseTip] = useState(
+    () => localStorage.getItem(IMAGE_DENOISE_TIP_STORAGE_KEY) === "1",
   );
 
   // Hardware detection
@@ -349,8 +451,9 @@ export function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeProgressText, setProbeProgressText] = useState<string | null>(null);
+  const [probePercent, setProbePercent] = useState(0);
   const cancelImport = useRef(false);
-  const skipProbe = useRef<(() => void) | null>(null);
+  const skipProbe = useRef<((all?: boolean) => void) | null>(null);
   const [canSkipProbe, setCanSkipProbe] = useState(false);
   const probeSequence = useRef(0);
   const [entryError, setEntryError] = useState<string | null>(null);
@@ -364,6 +467,56 @@ export function App() {
   const [rememberSettings, setRememberSettings] = useState(Boolean(startup));
   const [startAdvanced, setStartAdvanced] = useState(() => localStorage.getItem(START_ADVANCED_STORAGE_KEY) === "1");
   const [appMode, setAppMode] = useState<ConfigMode>(startup?.mode ?? (startAdvanced ? "advanced" : "basic"));
+  const [modeExitTab, setModeExitTab] = useState<AppTab | null>(null);
+  const [hoveredTabIcon, setHoveredTabIcon] = useState<AppTab | null>(null);
+  const tabHoverTimerRef = useRef<number | null>(null);
+  const [viewerBtnHovered, setViewerBtnHovered] = useState(false);
+  const viewerHoverTimerRef = useRef<number | null>(null);
+  const mainContentRef = useRef<HTMLElement>(null);
+  const leavingAdvanced = modeExitTab === activeTab && appMode === "advanced";
+
+  const clearTabHoverTimer = useCallback(() => {
+    if (tabHoverTimerRef.current !== null) {
+      window.clearTimeout(tabHoverTimerRef.current);
+      tabHoverTimerRef.current = null;
+    }
+  }, []);
+
+  const clearViewerHoverTimer = useCallback(() => {
+    if (viewerHoverTimerRef.current !== null) {
+      window.clearTimeout(viewerHoverTimerRef.current);
+      viewerHoverTimerRef.current = null;
+    }
+  }, []);
+
+  const handleTabPointerEnter = useCallback((tabId: AppTab) => {
+    clearTabHoverTimer();
+    setHoveredTabIcon((prev) => (prev === tabId ? prev : null));
+    tabHoverTimerRef.current = window.setTimeout(() => {
+      tabHoverTimerRef.current = null;
+      setHoveredTabIcon(tabId);
+    }, TAB_ICON_HOVER_DELAY_MS);
+  }, [clearTabHoverTimer]);
+
+  const handleTabPointerLeave = useCallback((tabId: AppTab) => {
+    clearTabHoverTimer();
+    setHoveredTabIcon((prev) => (prev === tabId ? null : prev));
+  }, [clearTabHoverTimer]);
+
+  useEffect(() => {
+    const onBlur = () => {
+      clearTabHoverTimer();
+      clearViewerHoverTimer();
+      setHoveredTabIcon(null);
+      setViewerBtnHovered(false);
+    };
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      clearTabHoverTimer();
+      clearViewerHoverTimer();
+    };
+  }, [clearTabHoverTimer, clearViewerHoverTimer]);
   const [rawMediaConfig, setRawMediaConfig] = useState<MediaConfig>(() =>
     startup?.media ?? ({ ...defaultMediaConfig([]), allowLarger: localStorage.getItem("omega_allow_larger") === "1",
       allowUpscale: localStorage.getItem("omegacompress_allow_upscale") === "1",
@@ -428,6 +581,12 @@ export function App() {
     }),
     [outputFiles, mediaConfig],
   );
+  const mp3TrackReductionCount = useMemo(() => checkedMediaItems.filter((item) => {
+    if (item.probe.category !== "Audio" || mediaAction(item, mediaConfig) !== "convert") return false;
+    const audio = { ...mediaConfig.audio, ...mediaConfig.fileOverrides?.[item.path]?.audio };
+    const codec = audio.codec ?? (audio.useLegacyMp3 ? "mp3" : "opus");
+    return codec === "mp3" && item.probe.streams.filter((stream) => stream.codec_type === "audio").length > 1;
+  }).length, [checkedMediaItems, mediaConfig]);
   const activeMediaItems = useMemo(
     () => outputFiles.filter((f) => f.probe.category !== "Other"),
     [outputFiles],
@@ -446,10 +605,33 @@ export function App() {
   const handleChangeAppMode = useCallback(
     (mode: ConfigMode) => {
       if (isRunning) return;
-      setAppMode(mode);
+      if (mode === "basic" && appMode === "advanced" &&
+          (activeTab === "media" || activeTab === "output") &&
+          window.matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+        setModeExitTab(activeTab);
+      } else {
+        setModeExitTab(null);
+        setAppMode(mode);
+      }
     },
-    [isRunning],
+    [activeTab, appMode, isRunning],
   );
+
+  useEffect(() => {
+    if (!modeExitTab) return;
+    const animations = leavingAdvanced
+      ? mainContentRef.current?.getAnimations({ subtree: true }).filter(
+          (animation) => animation instanceof CSSAnimation && animation.animationName === "advanced-disappear",
+        ) ?? []
+      : [];
+    let cancelled = false;
+    void Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
+      if (cancelled) return;
+      setAppMode("basic");
+      setModeExitTab(null);
+    });
+    return () => { cancelled = true; };
+  }, [leavingAdvanced, modeExitTab]);
 
   const handleChangeMediaConfig = useCallback(
     (next: MediaConfig | ((current: MediaConfig) => MediaConfig)) => {
@@ -518,9 +700,11 @@ export function App() {
   const [lossyModalOpen, setLossyModalOpen] = useState(false);
   const [confirmReplaceModalOpen, setConfirmReplaceModalOpen] = useState(false);
   const [deleteAfterEach, setDeleteAfterEach] = useState(false);
-  const canUseProgressivePack = wantPack && (packConfig.format === "zip" || packConfig.format === "zst") &&
-    !packConfig.encrypt && !outputAdvancedConfig.enabled;
-  const progressivePackName = packConfig.format === "zst" ? "TAR.ZST" : "ZIP";
+  const effectivePackFormat = resolveEffectivePackFormat(packConfig);
+  const usesArchiveVolumes = wantPack && appMode === "advanced" && packConfig.volumeSizeMiB != null;
+  const canUseProgressivePack = wantPack && (effectivePackFormat === "zip" || effectivePackFormat === "zst") &&
+    !packConfig.encrypt && !outputAdvancedConfig.enabled && !usesArchiveVolumes;
+  const progressivePackName = effectivePackFormat === "zst" ? "TAR.ZST" : "ZIP";
   const canDeleteAfterEach = appMode === "advanced" && destinationKind === "replace_originals" &&
     ((!wantPack && !outputPlan.hasAnyPack) || canUseProgressivePack);
   const [pendingZip, setPendingZip] = useState<PendingProgressiveZip | null>(null);
@@ -538,8 +722,8 @@ export function App() {
   const deleteImmediately = canDeleteAfterEach && deleteAfterEach;
   const useProgressivePack = deleteImmediately && canUseProgressivePack;
   useEffect(() => {
-    setDeleteAfterEach(false);
-  }, [canDeleteAfterEach, packConfig.format, wantPack]);
+    if (!canDeleteAfterEach) setDeleteAfterEach(false);
+  }, [canDeleteAfterEach]);
   const [confirmCloseModalOpen, setConfirmCloseModalOpen] = useState(false);
   const [closingApp, setClosingApp] = useState(false);
   const [trashFallbackPrompt, setTrashFallbackPrompt] = useState<{
@@ -559,6 +743,8 @@ export function App() {
   const [pendingConfirmation, setPendingConfirmation] = useState<{
     title: string;
     description: string;
+    confirmLabel?: string;
+    destructive?: boolean;
     action: () => void;
   } | null>(null);
   const cancelRequested = useRef(false);
@@ -649,7 +835,24 @@ export function App() {
   const packChanged = rawPackConfig.level !== packLevelDefault || rawPackConfig.threads != null;
   const settingsChanged = dirtyMediaSections.length > 0 || packChanged ||
     rawMediaConfig.cpuThreads != null || rawMediaConfig.allowLarger || Boolean(rawMediaConfig.allowUpscale) || rawMediaConfig.originalAction === "skip" ||
-    Boolean(defaultOutputDir) || theme !== "system" || uiScale !== "default" || lang !== "pt" || hideLossyWarning || hideGpuTip || hideGifTip || startAdvanced || rememberSettings;
+    MEDIA_SECTIONS.some((section) => !rawMediaConfig[section].enabled) ||
+    files.some((file) => !file.included || file.originalAction !== undefined) ||
+    wantPack || rawPackConfig.format !== "zst" || rawPackConfig.useZipCompat ||
+    rawPackConfig.encrypt || Boolean(rawPackConfig.password || rawPackConfig.passwordConfirm) ||
+    rawPackConfig.archiveName !== "OmegaPack" || rawPackConfig.volumeSizeMiB != null || outputAdvancedConfig.enabled ||
+    outputAdvancedConfig.splitMode !== "none" || outputAdvancedConfig.detachedPaths.length > 0 ||
+    Object.keys(outputAdvancedConfig.fileOverrides).length > 0 || Object.keys(outputAdvancedConfig.blockRules).length > 0 ||
+    Object.keys(outputAdvancedConfig.customBlocks ?? {}).length > 0 ||
+    destinationKind !== "another_folder" || Boolean(customTargetDir) || requireCleanMetadata || deleteAfterEach ||
+    Boolean(defaultOutputDir) || theme !== "system" || uiScale !== "default" || lang !== "pt" || hideLossyWarning || hideGpuTip || hideGifTip || hideImageDenoiseTip || startAdvanced || rememberSettings ||
+    entryViewState.collapsedGroups.size > 0 || !entryViewState.separateByType ||
+    entryViewState.sortBy !== "added" || entryViewState.sortDir !== "asc" ||
+    entryViewState.search.length > 0 ||
+    mediaViewState.showImages || mediaViewState.showVideos || mediaViewState.showAudios ||
+    mediaViewState.dismissedImageWarnings.length > 0 ||
+    statusViewState.query.length > 0 || statusViewState.resultFilter !== "all";
+  const resetSettingsLabel = tr("Resetar todas as configurações para o padrão", "Reset all settings to defaults");
+  const resetBlocked = isRunning || probing || progressiveZipRunning || confirmationPending;
 
   function resetMediaSection(section: MediaSection) {
     if (isRunning) return;
@@ -669,25 +872,76 @@ export function App() {
     setHideLossyWarning(false);
     setHideGpuTip(false);
     setHideGifTip(false);
+    setHideImageDenoiseTip(false);
+  }
+
+  const [globalResetSpinTick, setGlobalResetSpinTick] = useState(0);
+  const [globalResetSpinning, setGlobalResetSpinning] = useState(false);
+  const globalResetSpinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (globalResetSpinTimerRef.current) clearTimeout(globalResetSpinTimerRef.current);
+    };
+  }, []);
+
+  function triggerGlobalResetSpin() {
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    if (globalResetSpinTimerRef.current) clearTimeout(globalResetSpinTimerRef.current);
+    setGlobalResetSpinning(true);
+    setGlobalResetSpinTick((t) => t + 1);
+    globalResetSpinTimerRef.current = setTimeout(() => {
+      setGlobalResetSpinning(false);
+      globalResetSpinTimerRef.current = null;
+    }, 420);
   }
 
   function resetSettings() {
+    triggerGlobalResetSpin();
     setRememberSettings(false);
     setStartAdvanced(false);
-    setRawMediaConfig({
-      ...resolvedMediaDefaults,
-      allowUpscale: false,
-      image: { ...resolvedMediaDefaults.image, enabled: rawMediaConfig.image.enabled },
-      video: { ...resolvedMediaDefaults.video, enabled: rawMediaConfig.video.enabled },
-      audio: { ...resolvedMediaDefaults.audio, enabled: rawMediaConfig.audio.enabled },
-    });
-    setRawPackConfig({ ...rawPackConfig, level: packLevelDefault, threads: null });
+    setAppMode("basic");
+    lastAutoCrfRef.current = resolvedMediaDefaults.video.crfValue;
+    setRawMediaConfig(resolvedMediaDefaults);
+    setFiles((current) => current.map((file) =>
+      file.included && file.originalAction === undefined ? file : { ...file, included: true, originalAction: undefined },
+    ));
+    setWantPack(false);
+    setRawPackConfig(defaultArchiveConfig());
+    setOutputAdvancedConfig(defaultOutputAdvancedConfig());
+    setDestinationKind("another_folder");
+    setCustomTargetDir("");
+    setRequireCleanMetadata(false);
+    setDeleteAfterEach(false);
     setDefaultOutputDir("");
     setOutputError(null);
     setTheme("system");
-    setUiScale("default");
+    handleChangeUiScale("default");
     setLang("pt");
+    setEntryViewState(defaultEntryTabViewState());
+    setMediaViewState(defaultMediaTabViewState());
+    setStatusViewState(defaultStatusTabViewState());
+    resetModalScrollMemory();
     restoreNotices();
+  }
+
+  useEffect(() => installScrollbarDoubleClickJump(), []);
+
+  function requestResetSettings() {
+    if (resetBlocked) return;
+    setPendingConfirmation({
+      title: tr("Restaurar todos os padrões?", "Restore all defaults?"),
+      description: tr(
+        "Restaura as preferências do app, as opções de saída e os ajustes por arquivo. Os arquivos continuam na fila.",
+        "Resets app preferences, output options, and per-file settings. Files stay in the queue.",
+      ),
+      action: resetSettings,
+    });
   }
 
   useEffect(() => {
@@ -699,6 +953,11 @@ export function App() {
     if (hideGifTip) localStorage.setItem(GIF_TIP_STORAGE_KEY, "1");
     else localStorage.removeItem(GIF_TIP_STORAGE_KEY);
   }, [hideGifTip]);
+
+  useEffect(() => {
+    if (hideImageDenoiseTip) localStorage.setItem(IMAGE_DENOISE_TIP_STORAGE_KEY, "1");
+    else localStorage.removeItem(IMAGE_DENOISE_TIP_STORAGE_KEY);
+  }, [hideImageDenoiseTip]);
 
   useEffect(() => {
     if (startAdvanced) localStorage.setItem(START_ADVANCED_STORAGE_KEY, "1");
@@ -713,7 +972,30 @@ export function App() {
 
     const apply = () => {
       const shouldDark = theme === "dark" || (theme === "system" && mq.matches);
-      root.classList.toggle("dark", shouldDark);
+      if (!themeMountedRef.current) {
+        themeMountedRef.current = true;
+        root.classList.toggle("dark", shouldDark);
+        return;
+      }
+      if (shouldDark === root.classList.contains("dark")) return;
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      type DocWithVt = Document & {
+        startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+      };
+      const startVt = (document as DocWithVt).startViewTransition?.bind(document);
+      if (!reducedMotion && startVt) {
+        root.setAttribute("data-theme-vt", "fade");
+        const vt = startVt(() => {
+          root.classList.toggle("dark", shouldDark);
+        });
+        vt.finished.finally(() => {
+          if (root.getAttribute("data-theme-vt") === "fade") {
+            root.removeAttribute("data-theme-vt");
+          }
+        });
+      } else {
+        root.classList.toggle("dark", shouldDark);
+      }
     };
 
     apply();
@@ -721,16 +1003,16 @@ export function App() {
     return () => mq.removeEventListener("change", apply);
   }, [theme]);
 
-  // Apply UI scale preference (90%, 100%, 110%, 120%)
-  useEffect(() => {
+  const handleChangeUiScale = useCallback((nextScale: UiScaleMode) => {
+    applyUiScaleRoot(nextScale);
+    setUiScale(nextScale);
+  }, []);
+
+  // Apply UI scale preference synchronously before paint (90%, 100%, 110%, 120%)
+  useLayoutEffect(() => {
     localStorage.setItem("omega_ui_scale", uiScale);
-    const pxMap: Record<UiScaleMode, string> = {
-      compact: "14.4px",
-      default: "16px",
-      large: "17.6px",
-      xlarge: "19.2px",
-    };
-    document.documentElement.style.fontSize = pxMap[uiScale] ?? "16px";
+    document.documentElement.style.fontSize = UI_SCALE_PX[uiScale] ?? "16px";
+    window.dispatchEvent(new CustomEvent("omega:uiscale"));
   }, [uiScale]);
 
   // Detect whether a native <select> will open upwards or downwards so its CSS transition originates from the button
@@ -741,13 +1023,21 @@ export function App() {
       const selectEl = target.closest("select");
       if (!selectEl) return;
       const rect = selectEl.getBoundingClientRect();
+      const remPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const estHeight = Math.min(
+        18 * remPx,
+        window.innerHeight * 0.45,
+        Math.max(120, selectEl.options.length * (2.2 * remPx) + 20),
+      );
       const spaceBelow = window.innerHeight - rect.bottom;
-      const shouldDropUp = spaceBelow < 260 && rect.top > spaceBelow;
+      const shouldDropUp = spaceBelow < estHeight + 16 && rect.top > spaceBelow;
       selectEl.dataset.dropUp = shouldDropUp ? "true" : "false";
     };
+    document.addEventListener("pointerenter", updateSelectDropDirection, true);
     document.addEventListener("pointerdown", updateSelectDropDirection, true);
     document.addEventListener("focusin", updateSelectDropDirection, true);
     return () => {
+      document.removeEventListener("pointerenter", updateSelectDropDirection, true);
       document.removeEventListener("pointerdown", updateSelectDropDirection, true);
       document.removeEventListener("focusin", updateSelectDropDirection, true);
     };
@@ -757,6 +1047,84 @@ export function App() {
   useEffect(() => {
     localStorage.setItem(DEFAULT_DIR_STORAGE_KEY, defaultOutputDir);
   }, [defaultOutputDir]);
+
+  useEffect(() => {
+    getDefaultBrowseDir()
+      .then((dir) => {
+        if (dir && !isTempDirectoryPath(dir)) setFallbackBrowseDir(dir);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const handleContextMenu = (event: MouseEvent) => {
+      event.preventDefault();
+      const target =
+        event.target instanceof Element
+          ? event.target.closest<HTMLElement>("[data-context-file-path]")
+          : null;
+      const filePath = target?.dataset.contextFilePath?.trim();
+      if (!target || !filePath) {
+        setContextMenu(null);
+        return;
+      }
+      const scope = target.dataset.contextScope ?? null;
+      let multiSelectActive = false;
+      let selectedInScope: string[] = [];
+      if (scope === "entry") {
+        selectedInScope = Array.from(entryViewStateRef.current.selectedForRemoval);
+        multiSelectActive = selectedInScope.length > 0;
+      } else if (scope === "media-modal" || scope === "output-modal") {
+        const state = modalMultiSelectRef.current[scope];
+        multiSelectActive = state.active;
+        selectedInScope = state.selectedPaths;
+      }
+      const targetPaths =
+        multiSelectActive && selectedInScope.length > 0
+          ? selectedInScope.includes(filePath)
+            ? selectedInScope
+            : [filePath]
+          : [filePath];
+      const container = target.closest<HTMLElement>("dialog[open]") ?? document.body;
+      const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 240));
+      const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 160));
+      setContextMenu({ x, y, path: filePath, targetPaths, multiSelectActive, scope, container });
+    };
+
+    window.addEventListener("contextmenu", handleContextMenu);
+    return () => window.removeEventListener("contextmenu", handleContextMenu);
+  }, []);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeOnPointer = (event: PointerEvent) => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest("[data-omega-context-menu]")
+      ) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const closeOnKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setContextMenu(null);
+      }
+    };
+    const close = () => setContextMenu(null);
+    window.addEventListener("pointerdown", closeOnPointer, true);
+    window.addEventListener("keydown", closeOnKey, true);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("pointerdown", closeOnPointer, true);
+      window.removeEventListener("keydown", closeOnKey, true);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("blur", close);
+    };
+  }, [contextMenu]);
 
   useEffect(() => {
     if (hideLossyWarning) {
@@ -1131,6 +1499,7 @@ export function App() {
       probingRef.current = true;
       cancelImport.current = false;
       setProbing(true);
+      setProbePercent(0);
       setProbeProgressText(tr("Listando novos arquivos...", "Listing new files..."));
       try {
         const { files: collected, skipped } = await collectInputFiles(rawPaths);
@@ -1156,70 +1525,112 @@ export function App() {
           return;
         }
 
-        const probedNew: InputFileItem[] = [];
-        for (let i = 0; i < newCollected.length; i++) {
-          if (cancelImport.current) break;
-          const item = newCollected[i];
-          setProbeProgressText(
-            tr(
-              `Analisando (${i + 1}/${newCollected.length}): ${getBasename(item.path)}`,
-              `Analyzing (${i + 1}/${newCollected.length}): ${getBasename(item.path)}`,
-            ),
-          );
-          try {
-            setCanSkipProbe(true);
-            const probeId = `${Date.now()}-${++probeSequence.current}`;
-            const res = await Promise.race([
-              probeFile(item.path, probeId),
-              new Promise<null>((resolve) => {
-                skipProbe.current = () => {
-                  resolve(null);
-                  cancelFileProbe(probeId).catch(() => {});
-                };
-              }),
-            ]);
-            if (!res) {
-              skipped.push({ path: item.path, reason: tr("Análise interrompida", "Analysis skipped") });
-              continue;
-            }
-            probedNew.push({
-              path: item.path,
-              relativePath: item.relative_path,
-              modifiedAtMs: item.modified_at_ms,
-              archiveSampleRatio: item.archive_sample_ratio,
-              probe: res,
-              included: true,
-            });
-          } catch (err) {
-            const detail = parseCommandError(err).message;
-            if (detail.includes("ffprobe timed out")) {
-              skipped.push({ path: item.path, reason: tr("Tempo limite de análise excedido", "Analysis timed out") });
-              continue;
-            }
-            probedNew.push({
-              path: item.path,
-              relativePath: item.relative_path,
-              modifiedAtMs: item.modified_at_ms,
-              archiveSampleRatio: item.archive_sample_ratio,
-              probe: {
-                path: item.path,
-                size_bytes: item.size_bytes,
-                format_name: "unknown",
-                duration_s: null,
-                bit_rate: null,
-                streams: [],
-                chapters: 0,
-                category: classifyByExtension(item.path),
-              },
-              included: true,
-            });
-          } finally {
-            skipProbe.current = null;
-            setCanSkipProbe(false);
+        const probedNew: Array<InputFileItem | undefined> = Array(newCollected.length);
+        const pending: number[] = [];
+        let completed = 0;
+        for (const [i, item] of newCollected.entries()) {
+          if (!item.known_document) {
+            pending.push(i);
+            continue;
+          }
+          probedNew[i] = {
+            path: item.path,
+            relativePath: item.relative_path,
+            modifiedAtMs: item.modified_at_ms,
+            archiveSampleRatio: item.archive_sample_ratio,
+            probe: {
+              path: item.path, size_bytes: item.size_bytes, format_name: "",
+              duration_s: null, bit_rate: null, streams: [], chapters: 0, category: "Other",
+            },
+            included: true,
+          };
+          completed++;
+        }
+
+        let next = 0;
+        const active = new Map<number, () => void>();
+        function updateProgress() {
+          const current = active.entries().next().value;
+          const total = newCollected.length;
+          setProbePercent(Math.round(completed * 100 / total));
+          setCanSkipProbe(Boolean(current));
+          skipProbe.current = current ? (all) => {
+            if (all) for (const cancel of active.values()) cancel();
+            else current[1]();
+          } : null;
+          if (current) {
+            const name = getBasename(newCollected[current[0]].path);
+            setProbeProgressText(tr(
+              `Analisando (${completed + 1}/${total}): ${name}`,
+              `Analyzing (${completed + 1}/${total}): ${name}`,
+            ));
           }
         }
 
-        setFiles((prev) => [...prev, ...probedNew]);
+        async function analyzePending() {
+          while (!cancelImport.current && next < pending.length) {
+            const i = pending[next++];
+            const item = newCollected[i];
+            const probeId = `${Date.now()}-${++probeSequence.current}`;
+            const cancelled = new Promise<null>((resolve) => {
+              active.set(i, () => {
+                resolve(null);
+                void cancelFileProbe(probeId).catch(() => {});
+              });
+            });
+            updateProgress();
+
+            let probe: InputFileItem["probe"] | null = null;
+            try {
+              probe = await Promise.race([probeFile(item.path, probeId), cancelled]);
+              if (!probe) skipped.push({ path: item.path, reason: tr("Análise interrompida", "Analysis skipped") });
+            } catch (err) {
+              const detail = parseCommandError(err).message;
+              if (detail.includes("ffprobe timed out")) {
+                skipped.push({ path: item.path, reason: tr("Tempo limite de análise excedido", "Analysis timed out") });
+              } else {
+                probe = {
+                  path: item.path, size_bytes: item.size_bytes, format_name: "unknown",
+                  duration_s: null, bit_rate: null, streams: [], chapters: 0,
+                  category: classifyByExtension(item.path),
+                };
+              }
+            } finally {
+              active.delete(i);
+              completed++;
+              updateProgress();
+            }
+
+            if (probe) {
+              probedNew[i] = {
+                path: item.path,
+                relativePath: item.relative_path,
+                modifiedAtMs: item.modified_at_ms,
+                archiveSampleRatio: item.archive_sample_ratio,
+                probe,
+                included: probe.category === "Other" || probe.size_bytes > 0,
+              };
+            }
+          }
+        }
+
+        const workers = Math.min(pending.length, newCollected.length >= 32 ? 4 : 1);
+        await Promise.all(Array.from({ length: workers }, analyzePending));
+        const newlyAdded = probedNew.filter((item): item is InputFileItem => item !== undefined);
+        const combinedForProgramCheck = [...files, ...newlyAdded];
+        const progDetection = detectProgramFolders(combinedForProgramCheck);
+        const finalNewlyAdded =
+          progDetection.programMediaPaths.size > 0
+            ? newlyAdded.map((item) =>
+                progDetection.programMediaPaths.has(item.path)
+                  ? { ...item, included: false }
+                  : item,
+              )
+            : newlyAdded;
+        if (progDetection.programMediaPaths.size > 0) {
+          setWantPack(true);
+        }
+        setFiles((prev) => [...prev, ...finalNewlyAdded]);
         setSkippedInputs([...skipped]);
 
       } catch (err) {
@@ -1369,6 +1780,66 @@ export function App() {
     [isRunning],
   );
 
+  const handleSetPathsIncluded = useCallback(
+    (
+      paths: string[],
+      included: boolean,
+      originalAction?: InputFileItem["originalAction"],
+    ) => {
+      if (isRunning || paths.length === 0) return;
+      const pathSet = new Set(paths);
+      setFiles((prev) =>
+        prev.map((item) =>
+          pathSet.has(item.path)
+            ? {
+                ...item,
+                included,
+                ...(originalAction !== undefined ? { originalAction } : {}),
+              }
+            : item,
+        ),
+      );
+    },
+    [isRunning],
+  );
+
+  const dismissGifTip = useCallback(() => {
+    try {
+      localStorage.setItem(GIF_TIP_STORAGE_KEY, "1");
+    } catch {
+      // ignore storage failure
+    }
+    setHideGifTip(true);
+  }, []);
+
+  const dismissImageDenoiseTip = useCallback(() => {
+    try {
+      localStorage.setItem(IMAGE_DENOISE_TIP_STORAGE_KEY, "1");
+    } catch {
+      // ignore storage failure
+    }
+    setHideImageDenoiseTip(true);
+  }, []);
+
+  const handleMediaMultiSelectChange = useCallback(
+    (active: boolean, selectedPaths: string[]) => {
+      modalMultiSelectRef.current["media-modal"] = { active, selectedPaths };
+    },
+    [],
+  );
+
+  const handleOutputMultiSelectChange = useCallback(
+    (active: boolean, selectedPaths: string[]) => {
+      modalMultiSelectRef.current["output-modal"] = { active, selectedPaths };
+    },
+    [],
+  );
+
+  const programFolderDetection = useMemo(
+    () => detectProgramFolders(files),
+    [files],
+  );
+
   function handleOriginalAction(path: string, originalAction?: InputFileItem["originalAction"]) {
     if (!isRunning) setFiles((prev) => prev.map((file) => file.path === path ? { ...file, originalAction } : file));
   }
@@ -1427,6 +1898,9 @@ export function App() {
     setEntryError(null);
     setSkippedInputs([]);
     setOutputError(null);
+    setEntryViewState((prev) =>
+      prev.selectedForRemoval.size > 0 ? { ...prev, selectedForRemoval: new Set() } : prev,
+    );
     setRawMediaConfig((prev) =>
       prev.fileOverrides && Object.keys(prev.fileOverrides).length > 0
         ? { ...prev, fileOverrides: {} }
@@ -1467,18 +1941,25 @@ export function App() {
     etaTrackedStageRef.current = null;
     setFinishedDurationSeconds(null);
     batchStartedAtRef.current = null;
+    setStatusViewState(defaultStatusTabViewState());
     setActiveTab("entry");
   }, []);
 
   // Derived summaries
   const resolvedDefaultDir = useMemo(() => {
-    if (defaultOutputDir.trim()) return defaultOutputDir.trim();
+    const chosenDefault = defaultOutputDir.trim();
+    if (chosenDefault && !isTempDirectoryPath(chosenDefault)) return chosenDefault;
     if (files.length > 0) {
       const parent = getParentDir(files[0].path);
-      return parent ? joinPath(parent, "OmegaCompress_Saida") : "OmegaCompress_Saida";
+      if (parent && !isTempDirectoryPath(parent)) {
+        return joinPath(parent, "OmegaCompress_Saida");
+      }
     }
-    return "";
-  }, [defaultOutputDir, files]);
+    if (fallbackBrowseDir) {
+      return joinPath(fallbackBrowseDir, "OmegaCompress_Saida");
+    }
+    return files.length > 0 ? "OmegaCompress_Saida" : "";
+  }, [defaultOutputDir, files, fallbackBrowseDir]);
 
   const effectiveTargetDir = customTargetDir.trim() || resolvedDefaultDir;
   const usesMainArchive = outputPlan.mainPackFiles.length > 0;
@@ -1488,17 +1969,17 @@ export function App() {
     ? predictSingleFileInnerExt(outputPlan.mainPackFiles[0], mediaConfig) || null
     : null;
   const previewTarget = destinationKind === "another_folder" && effectiveTargetDir ? effectiveTargetDir : null;
-  const previewKey = JSON.stringify([packConfig.archiveName, previewFormat, previewSingle, previewInnerExt, previewTarget]);
+  const previewKey = JSON.stringify([packConfig.archiveName, previewFormat, previewSingle, previewInnerExt, previewTarget, usesArchiveVolumes]);
   const [preview, setPreview] = useState<{ key: string; name?: string; invalid?: boolean }>();
   const currentPreview = preview?.key === previewKey ? preview : undefined;
   useEffect(() => {
     if (!usesMainArchive) return;
     let active = true;
-    previewArchiveName(packConfig.archiveName, previewFormat, previewSingle, previewInnerExt, previewTarget)
+    previewArchiveName(packConfig.archiveName, previewFormat, previewSingle, previewInnerExt, previewTarget, usesArchiveVolumes)
       .then((name) => { if (active) setPreview({ key: previewKey, name }); })
       .catch(() => { if (active) setPreview({ key: previewKey, invalid: true }); });
     return () => { active = false; };
-  }, [usesMainArchive, packConfig.archiveName, previewFormat, previewSingle, previewInnerExt, previewTarget, previewKey]);
+  }, [usesMainArchive, packConfig.archiveName, previewFormat, previewSingle, previewInnerExt, previewTarget, usesArchiveVolumes, previewKey]);
 
   const buildDestinationMode = useCallback(
     (allowPermanentDelete: boolean): DestinationMode => {
@@ -1536,8 +2017,16 @@ export function App() {
 
       try {
         let res: FinalizeResult;
+        const finalizableResults = mergedResults.filter((r) => r.status !== "failed");
+        const emptyFinalizeResult: FinalizeResult = {
+          archive_path: null,
+          archive_size_bytes: null,
+          archives: [],
+          items: [],
+          replacement_error: null,
+        };
         if (outputPlan.hasMixedOutputs || outputPlan.customPacks.length > 0) {
-          const resultByPath = new Map(mergedResults.map((r) => [r.originalPath, r]));
+          const resultByPath = new Map(finalizableResults.map((r) => [r.originalPath, r]));
           const looseResults = outputPlan.separateFiles
             .map((f) => resultByPath.get(f.path))
             .filter((r): r is OptimizedItemResult => Boolean(r));
@@ -1561,22 +2050,28 @@ export function App() {
               });
             }
           }
-          res = await finalizeBatchOutput(
-            looseResults,
-            null,
-            mode,
-            systemThreads,
-            sourceStamps,
-            archiveGroups,
-          );
+          res =
+            looseResults.length === 0 && archiveGroups.length === 0
+              ? emptyFinalizeResult
+              : await finalizeBatchOutput(
+                  looseResults,
+                  null,
+                  mode,
+                  systemThreads,
+                  sourceStamps,
+                  archiveGroups,
+                );
         } else {
-          res = await finalizeBatchOutput(
-            mergedResults,
-            outputPlan.hasAnyPack ? packConfig : null,
-            mode,
-            systemThreads,
-            sourceStamps,
-          );
+          res =
+            finalizableResults.length === 0
+              ? emptyFinalizeResult
+              : await finalizeBatchOutput(
+                  finalizableResults,
+                  outputPlan.hasAnyPack ? packConfig : null,
+                  mode,
+                  systemThreads,
+                  sourceStamps,
+                );
         }
         setFinalizeResult(res);
         const pendingTrashItems = res.items
@@ -1827,6 +2322,7 @@ export function App() {
       const progressByPath = new Map<string, number>();
       let totalWeight = 0;
       let cpuAv1Weight = 0;
+      let hasCpuAv1TwoPass = false;
       for (const item of checkedMediaItems) {
         if (mediaAction(item, mediaConfig) === "metadata") {
           const weight = Math.max(1, item.probe.size_bytes / (50 * 1024 * 1024));
@@ -1845,15 +2341,8 @@ export function App() {
           matchingGpuEncoders(gpuEncoders, itemFamily).length > 0;
         const twoPassVideo =
           mediaConfig.mode === "advanced" && itemRateMode === "vbr" && (itemOv?.multipass ?? mediaConfig.video.multipass) && !itemUsesGpu;
-        let videoCtx:
-          | {
-              durationS?: number | null;
-              width?: number | null;
-              height?: number | null;
-              fps?: number | null;
-              codecFamily?: "av1" | "hevc" | "vp9";
-            }
-          | undefined;
+        let videoCtx: VideoWeightContext | undefined;
+        let imageCtx: ImageWeightContext | undefined;
         if (item.probe.category === "Video") {
           const dims = probeMediaDimensions(item.probe);
           const itemScaleMode = itemOv?.scaleMode ?? mediaConfig.video.scaleMode;
@@ -1868,12 +2357,39 @@ export function App() {
           const srcFps = probeVideoFps(item.probe) ?? 30;
           const itemMaxFps = itemOv?.maxFps !== undefined ? itemOv.maxFps : mediaConfig.video.maxFps;
           const effFps = itemMaxFps != null ? Math.min(srcFps, itemMaxFps) : srcFps;
+          const itemTier = itemOv?.tier ?? mediaConfig.video.tier;
+          const effPreset =
+            mediaConfig.mode === "advanced"
+              ? (itemOv?.preset ?? mediaConfig.video.preset)
+              : itemFamily === "av1" && !itemUsesGpu
+                ? (outLong > 0 && outLong < 1760 ? 5 : 6)
+                : itemFamily === "vp9"
+                  ? (itemTier === "high" ? 4 : 3)
+                  : 7;
           videoCtx = {
             durationS: item.probe.duration_s,
             width: effWidth,
             height: effHeight,
             fps: effFps,
             codecFamily: itemFamily,
+            preset: effPreset,
+          };
+        } else if (item.probe.category === "Image") {
+          const imgOv = mediaConfig.fileOverrides?.[item.path]?.image;
+          const effImg = { ...mediaConfig.image, ...imgOv };
+          const dims = probeMediaDimensions(item.probe);
+          const vStream = primaryVideoStream(item.probe);
+          const imgCodec = effImg.codec ?? (effImg.useLegacyWebp ? "webp" : "avif");
+          imageCtx = {
+            width: dims?.width ?? null,
+            height: dims?.height ?? null,
+            isAnimated: isAnimatedImageItem(item),
+            frameCount: vStream?.nb_frames ?? null,
+            codec: imgCodec,
+            speed: mediaConfig.mode === "advanced" ? (effImg.speed ?? 6) : 6,
+            lossless:
+              mediaConfig.mode === "advanced" &&
+              (Boolean(effImg.avifLossless) || (effImg.quality ?? 0) >= 100),
           };
         }
         const w = estimateMediaItemWeight(
@@ -1882,6 +2398,7 @@ export function App() {
           itemUsesGpu,
           twoPassVideo,
           videoCtx,
+          imageCtx,
         );
         weightByPath.set(item.path, w);
         progressByPath.set(item.path, 0);
@@ -1889,9 +2406,19 @@ export function App() {
         if (item.probe.category === "Video" && itemFamily === "av1" && !itemUsesGpu &&
             (itemOv?.enabled ?? mediaConfig.video.enabled)) {
           cpuAv1Weight += w;
+          hasCpuAv1TwoPass ||= twoPassVideo;
         }
       }
-      etaTrackerRef.current = createEtaTracker(totalWeight > 0 ? 0.08 * cpuAv1Weight / totalWeight : 0);
+      const cpuAv1Share = totalWeight > 0 ? cpuAv1Weight / totalWeight : 0;
+      // In a batch the first file may be faster. For a single two-pass AV1,
+      // move part of the startup reserve to the middle of the encode.
+      const twoPassReserve = checkedMediaItems.length === 1 && hasCpuAv1TwoPass ? 0.04 : 0;
+      const batchReserve = checkedMediaItems.length > 1 ? 0.07 * cpuAv1Share : 0;
+      etaTrackerRef.current = createEtaTracker(
+        0.08 * cpuAv1Share - twoPassReserve,
+        batchReserve + twoPassReserve,
+      );
+      etaTrackedStageRef.current = "media";
 
       // An item is active once it reports progress and leaves the set at 100%.
       const active = new Map<string, number>();
@@ -2044,7 +2571,8 @@ export function App() {
   }, [outputFiles, checkedMediaItems, mediaConfig, gpuEncoders, outputPlan.hasAnyPack, outputPlan.effectivePackByPath, destinationKind, deleteImmediately, useProgressivePack, systemThreads, verifyRequestedMetadata, runFinalizeStep, runProgressiveZip, lang, tr]);
 
   const handleRequestStart = useCallback(() => {
-    if (outputFiles.length === 0 || probing || isRunning || confirmationPendingRef.current || (usesMainArchive && !currentPreview?.name)) return;
+    if (outputFiles.length === 0 || probing || isRunning || confirmationPendingRef.current ||
+        (usesMainArchive && !currentPreview?.name)) return;
 
     if (outputPlan.validationError) {
       setActiveTab("output");
@@ -2054,7 +2582,8 @@ export function App() {
 
     setOutputError(null);
 
-    if (!hideLossyWarning && checkedMediaItems.some((file) => mediaAction(file, mediaConfig) === "convert")) {
+    if (mp3TrackReductionCount > 0 || (!hideLossyWarning &&
+        checkedMediaItems.some((file) => mediaAction(file, mediaConfig) === "convert"))) {
       confirmationPendingRef.current = true;
       setLossyModalOpen(true);
       return;
@@ -2077,6 +2606,7 @@ export function App() {
     checkedMediaItems,
     mediaConfig,
     hideLossyWarning,
+    mp3TrackReductionCount,
     destinationKind,
     executeUnifiedPipeline,
     tr,
@@ -2093,6 +2623,17 @@ export function App() {
     }
   }, []);
 
+  const footerActionLabels = {
+    media: tr("Configurar Mídia", "Configure Media"),
+    configureOutput: tr("Configurar Saída", "Configure Output"),
+    chooseOutput: tr("Escolher Saída", "Choose Output"),
+    start: tr("Iniciar Processamento", "Start Processing"),
+  };
+  const entryActionGoesToMedia = files.length === 0 || checkedMediaItems.length > 0;
+  const footerActionLabel = activeTab === "entry"
+    ? (entryActionGoesToMedia ? footerActionLabels.media : footerActionLabels.configureOutput)
+    : activeTab === "media" ? footerActionLabels.chooseOutput : footerActionLabels.start;
+  const footerActionSizing = "inline-flex items-center gap-2 whitespace-nowrap px-4 py-2.5 text-sm font-bold xl:px-6 xl:py-3 xl:text-base";
   const showBottomBar =
     activeTab === "entry" || activeTab === "media" || activeTab === "output";
 
@@ -2109,6 +2650,12 @@ export function App() {
     () => outputFiles.reduce((acc, f) => acc + f.probe.size_bytes, 0),
     [outputFiles],
   );
+  const totalQueuedBytes = useMemo(
+    () => files.reduce((acc, file) => acc + file.probe.size_bytes, 0),
+    [files],
+  );
+  const ignoredFileCount = files.length - outputFiles.length;
+  const ignoredBytes = totalQueuedBytes - totalEntryBytes;
 
   const completionOutputDir = useMemo(() => {
     const firstArchive = finalizeResult?.archives?.[0]?.path ?? finalizeResult?.archive_path;
@@ -2238,10 +2785,10 @@ export function App() {
     return () => window.clearInterval(id);
   }, [execStage]);
 
-  const tabs: { id: AppTab; label: string; Icon: typeof FolderInput }[] = [
-    { id: "entry", label: tr(`Entrada (${files.length})`, `Input (${files.length})`), Icon: FolderInput },
-    { id: "media", label: tr("Mídia", "Media"), Icon: Film },
-    { id: "output", label: tr("Saída e Compactação", "Output & Packaging"), Icon: Save },
+  const tabs: { id: AppTab; label: string }[] = [
+    { id: "entry", label: tr(`Entrada (${files.length})`, `Input (${files.length})`) },
+    { id: "media", label: tr("Mídia", "Media") },
+    { id: "output", label: tr("Saída e Compactação", "Output & Packaging") },
     {
       id: "status",
       label:
@@ -2250,10 +2797,9 @@ export function App() {
             ? tr("Status / Resultado ⚠", "Status / Results ⚠")
             : tr("Status / Resultado ✓", "Status / Results ✓")
           : tr("Status / Resultado", "Status / Results"),
-      Icon: BarChart3,
     },
-    { id: "settings", label: tr("Configurações", "Settings"), Icon: Settings },
-    { id: "about", label: tr("Sobre", "About"), Icon: Info },
+    { id: "settings", label: tr("Configurações", "Settings") },
+    { id: "about", label: tr("Sobre", "About") },
   ];
 
   return (
@@ -2292,6 +2838,18 @@ export function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+              {probing && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("entry")}
+                  aria-label={tr(`Analisando arquivos, ${probePercent}%`, `Analyzing files, ${probePercent}%`)}
+                  className="inline-flex w-[5rem] shrink-0 items-center justify-center gap-1.5 px-2 py-1 rounded-full text-xs font-bold tabular-nums bg-sky-500/15 text-sky-700 dark:text-sky-300 cursor-pointer"
+                >
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                  <span>{probePercent}%</span>
+                </button>
+              )}
+
               {isRunning && activeTab !== "status" && (
                 <button
                   type="button"
@@ -2352,62 +2910,180 @@ export function App() {
 
               <button
                 type="button"
+                data-action-btn="viewer"
                 onClick={() => openArchiveViewer(null, null)}
+                onPointerEnter={(e) => {
+                  if (e.pointerType === "touch") return;
+                  clearViewerHoverTimer();
+                  viewerHoverTimerRef.current = window.setTimeout(() => {
+                    viewerHoverTimerRef.current = null;
+                    setViewerBtnHovered(true);
+                  }, HEADER_ACTION_HOVER_DELAY_MS);
+                }}
+                onPointerLeave={() => {
+                  clearViewerHoverTimer();
+                  setViewerBtnHovered(false);
+                }}
+                onPointerCancel={() => {
+                  clearViewerHoverTimer();
+                  setViewerBtnHovered(false);
+                }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 transition cursor-pointer"
                 title={tr(
                   "Abrir o Visualizador de Pacotes e Mídias em uma janela separada",
                   "Open Archive & File Viewer in a separate window",
                 )}
               >
-                <PackageOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <HeaderActionIcon
+                  variant="viewer"
+                  animate={viewerBtnHovered}
+                  className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400"
+                />
                 {tr("Visualizador de Pacotes", "Archive Viewer")}
               </button>
 
               <ModeSwitch
-                mode={appMode}
+                mode={modeExitTab ? "basic" : appMode}
                 onChange={handleChangeAppMode}
                 size="sm"
                 disabled={isRunning}
               />
+              {settingsChanged ? (
+                <HoverTooltip content={resetSettingsLabel} className="shrink-0">
+                  <button
+                    type="button"
+                    aria-label={resetSettingsLabel}
+                    disabled={resetBlocked}
+                    onClick={requestResetSettings}
+                    className="inline-flex size-[34px] items-center justify-center rounded-xl border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <RotateCcw
+                      key={globalResetSpinTick}
+                      className={globalResetSpinning ? "size-4 reset-icon-spin text-emerald-500" : "size-4"}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </HoverTooltip>
+              ) : globalResetSpinning ? (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  className="pointer-events-none reset-btn-exit inline-flex size-[34px] shrink-0 items-center justify-center rounded-xl border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 text-emerald-500"
+                >
+                  <RotateCcw
+                    key={globalResetSpinTick}
+                    className="size-4 reset-icon-spin text-emerald-500"
+                    aria-hidden="true"
+                  />
+                </button>
+              ) : (
+                <span aria-hidden="true" className="size-[34px] shrink-0" />
+              )}
             </div>
           </div>
 
           <nav
+            ref={tabNavRef}
+            data-transition={tabView.motion}
+            data-rapid={tabView.rapid ? "true" : undefined}
             aria-label={tr("Navegação Principal", "Main Navigation")}
-            className="flex items-center gap-1.5 overflow-x-auto pb-1"
+            className="tab-navigation relative isolate flex items-center gap-3 overflow-x-auto py-1 px-1"
           >
-            {tabs.map((t) => {
-              const active = activeTab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setActiveTab(t.id)}
-                  aria-current={active ? "page" : undefined}
-                  className={`relative shrink-0 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer ${
-                    active
-                      ? "bg-emerald-600 text-white shadow-xs"
-                      : "text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-zinc-800/80"
-                  }`}
-                >
-                  <t.Icon className="mr-1.5 inline-block h-4 w-4 align-text-bottom" aria-hidden="true" />
-                  {t.label}
-                  {t.id === "status" && isRunning && (
-                    <span className="ml-1.5 inline-block w-2 h-2 rounded-full bg-amber-300 animate-ping" />
-                  )}
-                </button>
-              );
-            })}
+            {tabView.outgoingIndicator && (
+              <span key={"outgoing-" + activeTab} aria-hidden="true"
+                className="tab-selection-outgoing pointer-events-none absolute left-0 top-0"
+                style={tabView.outgoingIndicator}
+              >
+                <span className="block size-full rounded-[11px] bg-emerald-600 shadow-xs" />
+              </span>
+            )}
+            {tabIndicator && (
+              <span aria-hidden="true"
+                className="tab-selection-indicator pointer-events-none absolute left-0 top-0"
+                style={tabIndicator}
+              >
+                <span
+                  key={tabView.motion === "group" ? activeTab : "within-group"}
+                  className="tab-selection-surface block size-full rounded-[11px] bg-emerald-600 shadow-xs"
+                />
+              </span>
+            )}
+            {[
+              { key: "workflow", label: tr("Fluxo de trabalho", "Workflow"), tabs: tabs.slice(0, 4) },
+              { key: "app", label: tr("Aplicativo", "Application"), tabs: tabs.slice(4) },
+            ].map((group) => (
+              <div key={group.key} role="group" aria-label={group.label}
+                className="flex shrink-0 items-center gap-1 rounded-2xl border border-slate-200 dark:border-zinc-700/80 p-1"
+              >
+                {group.tabs.map((t) => {
+                  const active = activeTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      data-tab-id={t.id}
+                      onClick={() => setActiveTab(t.id)}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType === "touch") return;
+                        handleTabPointerEnter(t.id);
+                      }}
+                      onPointerLeave={() => handleTabPointerLeave(t.id)}
+                      onPointerCancel={() => handleTabPointerLeave(t.id)}
+                      aria-current={active ? "page" : undefined}
+                      className={`group relative z-10 shrink-0 ${uiScale === "xlarge" ? "px-2.5 py-2" : "px-3.5 py-2"} rounded-[11px] text-xs sm:text-sm font-semibold transition-colors duration-120 ease-out motion-reduce:transition-none cursor-pointer ${
+                        active
+                          ? "text-white"
+                          : "text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-zinc-800/80"
+                      }`}
+                    >
+                      <span className="inline-flex items-center tabular-nums origin-center transition-transform duration-120 ease-out group-hover:scale-[1.04] group-active:scale-[0.98] motion-reduce:transition-none motion-reduce:group-hover:scale-100 motion-reduce:group-active:scale-100">
+                        <TabNavIcon
+                          tabId={t.id}
+                          animate={hoveredTabIcon === t.id}
+                          className="mr-1.5 inline-block h-4 w-4 align-text-bottom"
+                        />
+                        {t.label}
+                      </span>
+                      {t.id === "entry" && probing && (
+                        <span
+                          aria-hidden="true"
+                          data-tab-dot="entry"
+                          className="pointer-events-none absolute top-1 right-1 flex size-2"
+                        >
+                          <span className="absolute inline-flex size-full rounded-full bg-sky-400 opacity-75 animate-ping motion-reduce:animate-none" />
+                          <span className="relative inline-flex size-2 rounded-full bg-sky-400" />
+                        </span>
+                      )}
+                      {t.id === "status" && isRunning && (
+                        <span
+                          aria-hidden="true"
+                          data-tab-dot="status"
+                          className="pointer-events-none absolute top-1 right-1 flex size-2"
+                        >
+                          <span className="absolute inline-flex size-full rounded-full bg-amber-400 opacity-75 animate-ping motion-reduce:animate-none" />
+                          <span className="relative inline-flex size-2 rounded-full bg-amber-400" />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
         </div>
       </header>
 
       {/* Main Content */}
-      <main key={activeTab} className="tab-scroll min-h-0 flex-1">
-        <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-6">
+      <main key={activeTab} ref={mainContentRef} inert={leavingAdvanced}
+        data-mode-exit={leavingAdvanced ? "true" : undefined}
+        className="tab-scroll min-h-0 flex-1 overflow-x-hidden">
+        <div className="tab-content w-full max-w-7xl mx-auto px-4 sm:px-6 py-6"
+          data-transition={tabView.motion} data-direction={tabView.direction}
+          data-rapid={tabView.rapid ? "true" : undefined}>
           <div role="status" aria-atomic="true" className="sr-only">{batchAnnouncement}</div>
           {pendingZip && !isRunning && (
-            <section className="mb-5 space-y-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
+            <section className="panel-reveal mb-5 space-y-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
               <p className="font-semibold">{tr(`${pendingPackName} pendente`, `Pending ${pendingPackName}`)}</p>
               <p className="break-all">{pendingZip.archive_path}</p>
               <p>{tr(
@@ -2431,7 +3107,7 @@ export function App() {
             </section>
           )}
           {rejectedInputs !== null && (
-            <div className="mb-5 flex items-start justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
+            <div className="panel-reveal mb-5 flex items-start justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
               <p role="status">{tr(
                 `${rejectedInputs} caminho(s) ficaram fora da fila. Envie novamente quando a operação ou confirmação terminar.`,
                 `${rejectedInputs} path(s) were not queued. Send them again when the operation or confirmation finishes.`,
@@ -2442,7 +3118,7 @@ export function App() {
             </div>
           )}
           {globalError && activeTab !== "status" && (
-            <div className="mb-5 flex items-start justify-between gap-3 rounded-2xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-300">
+            <div className="panel-reveal mb-5 flex items-start justify-between gap-3 rounded-2xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-300">
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{globalError}</span>
@@ -2470,7 +3146,7 @@ export function App() {
             </details>
           )}
           {activeTab === "entry" && !wantPack && !outputPlan.hasAnyPack && !isRunning && documentItems.length > 0 && (
-            <div className="mx-auto mb-5 flex max-w-5xl flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-300 px-3 py-2 text-sm dark:border-zinc-700">
+            <div className="panel-reveal mx-auto mb-5 flex max-w-5xl flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-300 px-3 py-2 text-sm dark:border-zinc-700">
               <span>{tr("Empacote o lote para compactar também os documentos.", "Package the batch to compress the documents too.")}</span>
               <button type="button" className="font-semibold underline" onClick={() => {
                 handleChangeWantPack(true);
@@ -2485,9 +3161,12 @@ export function App() {
               disabled={isRunning}
               isDragging={isDragging}
               progressText={probeProgressText}
-              onCancelImport={() => { cancelImport.current = true; skipProbe.current?.(); }}
+              onCancelImport={() => { cancelImport.current = true; skipProbe.current?.(true); }}
               onSkipProbe={canSkipProbe ? () => skipProbe.current?.() : undefined}
               error={entryError}
+              viewState={entryViewState}
+              onChangeViewState={setEntryViewState}
+              onRequestConfirm={setPendingConfirmation}
               onPathsAdded={handlePathsAdded}
               onSetAllMediaIncluded={(included) => {
                 if (!isRunningRef.current && !probingRef.current) {
@@ -2503,6 +3182,8 @@ export function App() {
               finalOutputEstimate={finalOutputEstimate}
               onOriginalAction={handleOriginalAction}
               onToggleMediaIncluded={handleToggleMediaIncluded}
+              onSetPathsIncluded={handleSetPathsIncluded}
+              programFolderDetection={programFolderDetection}
               onRemovePaths={handleRemovePaths}
               onClearAll={() => setPendingConfirmation({
                 title: tr("Limpar a fila?", "Clear the queue?"),
@@ -2527,8 +3208,14 @@ export function App() {
               hideGpuTip={hideGpuTip}
               onDismissGpuTip={() => setHideGpuTip(true)}
               hideGifTip={hideGifTip}
-              onDismissGifTip={() => setHideGifTip(true)}
+              onDismissGifTip={dismissGifTip}
+              hideImageDenoiseTip={hideImageDenoiseTip}
+              onDismissImageDenoiseTip={dismissImageDenoiseTip}
               onToggleFileIncluded={handleToggleMediaIncluded}
+              onSetPathsIncluded={handleSetPathsIncluded}
+              onRemovePaths={handleRemovePaths}
+              onMultiSelectStateChange={handleMediaMultiSelectChange}
+              onRequestConfirm={setPendingConfirmation}
               requireCleanMetadata={requireCleanMetadata}
               onChangeRequireCleanMetadata={setRequireCleanMetadata}
               estimate={estimate}
@@ -2542,6 +3229,8 @@ export function App() {
               samplingItemPaths={samplingItemPaths}
               disabled={isRunning}
               onGoToStatus={() => setActiveTab("status")}
+              viewState={mediaViewState}
+              onChangeViewState={setMediaViewState}
             />
           )}
 
@@ -2582,6 +3271,10 @@ export function App() {
               disabled={isRunning}
               error={outputError}
               onGoToStatus={() => setActiveTab("status")}
+              onSetPathsIncluded={handleSetPathsIncluded}
+              onRemovePaths={handleRemovePaths}
+              onMultiSelectStateChange={handleOutputMultiSelectChange}
+              onRequestConfirm={setPendingConfirmation}
             />
           )}
 
@@ -2609,6 +3302,8 @@ export function App() {
               onOpenArchive={(archivePath) => openArchiveViewer(archivePath, null)}
               onOpenFolder={handleOpenFolder}
               onGoToEntry={() => setActiveTab("entry")}
+              viewState={statusViewState}
+              onChangeViewState={setStatusViewState}
               onResetForNewBatch={() => setPendingConfirmation({
                 title: tr("Começar um novo lote?", "Start a new batch?"),
                 description: tr("A fila e o resultado atual serão limpos. Seus arquivos no disco serão mantidos.", "The current queue and results will be cleared. Your files on disk will be kept."),
@@ -2622,7 +3317,7 @@ export function App() {
               theme={theme}
               onChangeTheme={setTheme}
               uiScale={uiScale}
-              onChangeUiScale={setUiScale}
+              onChangeUiScale={handleChangeUiScale}
               defaultOutputDir={defaultOutputDir}
               onChangeDefaultOutputDir={setDefaultOutputDir}
               hideLossyWarning={hideLossyWarning}
@@ -2635,15 +3330,9 @@ export function App() {
               onChangeAllowUpscale={(enabled) =>
                 setRawMediaConfig((current) => ({ ...current, allowUpscale: enabled }))
               }
-              onRestoreNotices={hideLossyWarning || hideGpuTip || hideGifTip ? restoreNotices : undefined}
-              onResetSettings={settingsChanged && !isRunning ? () => setPendingConfirmation({
-                title: tr("Restaurar todos os padrões?", "Restore all defaults?"),
-                description: tr(
-                  "Restaura os ajustes de compressão e as preferências do app. A fila, as escolhas do lote e a senha serão mantidas.",
-                  "Resets compression tuning and app preferences. Your queue, batch choices, and password will be kept.",
-                ),
-                action: resetSettings,
-              }) : undefined}
+              onRestoreNotices={hideLossyWarning || hideGpuTip || hideGifTip || hideImageDenoiseTip ? restoreNotices : undefined}
+              onResetSettings={settingsChanged && !resetBlocked ? requestResetSettings : undefined}
+              resetSpinTick={globalResetSpinTick}
             />
           )}
 
@@ -2659,17 +3348,24 @@ export function App() {
 
       {/* Persistent Bottom Action Bar */}
       {showBottomBar && (
-        <footer className="relative shrink-0 z-30 border-t border-slate-200 dark:border-zinc-800 bg-paper/95 dark:bg-zinc-950/95 backdrop-blur-md shadow-lg">
+        <footer inert={leavingAdvanced} data-rapid={tabView.rapid ? "true" : undefined} className="tab-footer relative shrink-0 z-30 border-t border-slate-200 dark:border-zinc-800 bg-paper/95 dark:bg-zinc-950/95 backdrop-blur-md shadow-lg">
           <div className="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <div className="min-w-0 flex-[1_1_9rem] space-y-0.5">
-              <div className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate">
+              <div className="flex flex-wrap items-baseline gap-x-2 text-sm font-bold text-slate-900 dark:text-zinc-100">
                 {files.length === 0
                   ? tr("Nenhum arquivo na fila", "No files in queue")
                   : tr(
-                      `${files.length} arquivo(s) · ${activeMediaItems.length} mídia(s) · ${documentItems.length} documento(s)`,
-                      `${files.length} file(s) · ${activeMediaItems.length} media · ${documentItems.length} document(s)`,
+                      `${outputFiles.length} arquivo(s) · ${activeMediaItems.length} mídia(s) · ${documentItems.length} documento(s)`,
+                      `${outputFiles.length} file(s) · ${activeMediaItems.length} media · ${documentItems.length} document(s)`,
                     )}
-                {outputFiles.length < files.length && <span> · {files.length - outputFiles.length} {tr("ignorado(s)", "skipped")}</span>}
+                {ignoredFileCount > 0 && (
+                  <span className="whitespace-nowrap text-[11px] font-medium text-red-700 dark:text-red-400">
+                    {ignoredFileCount === 1
+                      ? tr(`1 arquivo ignorado · ${formatBytes(ignoredBytes)}`, `1 skipped file · ${formatBytes(ignoredBytes)}`)
+                      : tr(`${ignoredFileCount} arquivos ignorados · ${formatBytes(ignoredBytes)}`,
+                          `${ignoredFileCount} skipped files · ${formatBytes(ignoredBytes)}`)}
+                  </span>
+                )}
               </div>
               {activeTab === "output" && startBlockReason ? (
                 <div id="start-block-reason" title={startBlockReason}
@@ -2804,54 +3500,42 @@ export function App() {
                 </div>
               )}
 
-              {(activeTab === "entry" || activeTab === "media") && canStart && (
-                <button type="button" onClick={handleRequestStart}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold text-emerald-800 whitespace-nowrap hover:bg-emerald-500/10 dark:text-emerald-300">
-                  <Play className="size-3.5" aria-hidden="true" />
-                  {tr("Iniciar com ajustes atuais", "Start with current settings")}
+              {files.length === 0 && activeTab !== "entry" && (
+                <button
+                  type="button"
+                  data-empty-entry-shortcut
+                  onClick={() => setActiveTab("entry")}
+                  className="panel-reveal inline-flex items-center gap-2 whitespace-nowrap rounded-xl border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 px-4 py-2.5 text-sm font-bold text-emerald-700 dark:text-emerald-300 transition cursor-pointer"
+                >
+                  <FolderInput className="size-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  {tr("Ir para Entrada", "Go to Input")}
                 </button>
               )}
 
-              {activeTab === "entry" && (
-                <button
-                  type="button"
-                  disabled={files.length === 0 || probing || isRunning}
-                  onClick={() =>
-                    setActiveTab(checkedMediaItems.length > 0 ? "media" : "output")
-                  }
-                  className="inline-flex items-center gap-2 px-4 xl:px-6 py-2.5 xl:py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm xl:text-base font-bold shadow-md transition cursor-pointer shrink-0 whitespace-nowrap"
-                >
-                  {files.length === 0 || checkedMediaItems.length > 0
-                    ? tr("Configurar Mídia", "Configure Media")
-                    : tr("Configurar Saída", "Configure Output")}
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              )}
-
-              {activeTab === "media" && (
-                <button
-                  type="button"
-                  disabled={files.length === 0 || probing || isRunning}
-                  onClick={() => setActiveTab("output")}
-                  className="inline-flex items-center gap-2 px-4 xl:px-6 py-2.5 xl:py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm xl:text-base font-bold shadow-md transition cursor-pointer shrink-0 whitespace-nowrap"
-                >
-                  {tr("Escolher Saída e Destino", "Choose Output & Destination")}
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              )}
-
-              {activeTab === "output" && (
-                <button
-                  type="button"
-                  disabled={!canStart}
-                  aria-describedby={startBlockReason ? "start-block-reason" : undefined}
-                  onClick={handleRequestStart}
-                  className="inline-flex items-center gap-2 px-4 xl:px-6 py-2.5 xl:py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm xl:text-base font-bold shadow-md transition cursor-pointer shrink-0 whitespace-nowrap"
-                >
-                  <Play className="w-4 h-4 fill-current" />
-                  {tr("Iniciar Processamento", "Start Processing")}
-                </button>
-              )}
+              <div className="footer-action-slot grid shrink-0 justify-items-end">
+                {Object.values(footerActionLabels).map((label) => (
+                  <span key={label} aria-hidden="true"
+                    className={`invisible pointer-events-none col-start-1 row-start-1 ${footerActionSizing}`}>
+                    {label}
+                    <span className="size-4" />
+                  </span>
+                ))}
+                <div key={activeTab} className="tab-footer-action col-start-1 row-start-1">
+                  <button
+                    type="button"
+                    disabled={activeTab === "output" ? !canStart : files.length === 0 || probing || isRunning}
+                    aria-describedby={activeTab === "output" && startBlockReason ? "start-block-reason" : undefined}
+                    onClick={activeTab === "output" ? handleRequestStart : () =>
+                      setActiveTab(activeTab === "entry" && entryActionGoesToMedia ? "media" : "output")
+                    }
+                    className={`${footerActionSizing} rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white shadow-md transition cursor-pointer`}
+                  >
+                    {activeTab === "output" && <Play className="size-4 fill-current" />}
+                    {footerActionLabel}
+                    {activeTab !== "output" && <ArrowRight className="size-4" />}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </footer>
@@ -2863,14 +3547,26 @@ export function App() {
             <h2 className="text-lg font-bold">{pendingConfirmation.title}</h2>
             <p className="text-sm text-slate-600 dark:text-zinc-300">{pendingConfirmation.description}</p>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setPendingConfirmation(null)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm dark:border-zinc-700">
+              <button
+                type="button"
+                onClick={() => setPendingConfirmation(null)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-100 dark:border-zinc-700 dark:hover:bg-zinc-800 cursor-pointer"
+              >
                 {tr("Cancelar", "Cancel")}
               </button>
-              <button type="button" onClick={() => {
-                pendingConfirmation.action();
-                setPendingConfirmation(null);
-              }} className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white">
-                {tr("Confirmar", "Confirm")}
+              <button
+                type="button"
+                onClick={() => {
+                  pendingConfirmation.action();
+                  setPendingConfirmation(null);
+                }}
+                className={`rounded-xl px-4 py-2 text-sm font-semibold text-white cursor-pointer ${
+                  pendingConfirmation.destructive
+                    ? "bg-red-600 hover:bg-red-500"
+                    : "bg-emerald-600 hover:bg-emerald-500"
+                }`}
+              >
+                {pendingConfirmation.confirmLabel ?? tr("Confirmar", "Confirm")}
               </button>
             </div>
           </div>
@@ -2880,6 +3576,7 @@ export function App() {
       {/* Lossy Media Optimization Warning Modal */}
       <LossyWarningModal
         allowLarger={mediaConfig.allowLarger}
+        mp3TrackReductionCount={mp3TrackReductionCount}
         open={lossyModalOpen}
         onCancel={() => setLossyModalOpen(false)}
         onConfirm={(dontShowAgain) => {
@@ -3107,6 +3804,134 @@ export function App() {
           </div>
         </Modal>
       )}
+
+      {contextMenu && (() => {
+        const targets = contextMenu.targetPaths.length > 0 ? contextMenu.targetPaths : [contextMenu.path];
+        const uniqueDirs: string[] = [];
+        const seenDirs = new Set<string>();
+        for (const p of targets) {
+          const dir = getParentDir(p) || p;
+          const key = dir.toLowerCase();
+          if (!seenDirs.has(key)) {
+            seenDirs.add(key);
+            uniqueDirs.push(dir);
+          }
+        }
+        const multiCount = targets.length;
+        const folderLabel =
+          multiCount <= 1
+            ? tr("Abrir pasta do arquivo", "Open file folder")
+            : uniqueDirs.length === 1
+              ? tr("Abrir pasta dos arquivos", "Open files folder")
+              : tr(`Abrir pastas (${uniqueDirs.length})`, `Open folders (${uniqueDirs.length})`);
+
+        return createPortal(
+          <div
+            data-omega-context-menu=""
+            role="menu"
+            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+            className="context-menu-in fixed z-[100] min-w-[210px] rounded-xl border border-slate-200 dark:border-zinc-700 bg-paper dark:bg-zinc-900 p-1 shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                if (multiCount <= 1) {
+                  void revealItemInDir(targets[0]).catch(() =>
+                    openFolderInExplorer(uniqueDirs[0] || targets[0]),
+                  );
+                } else {
+                  for (const dir of uniqueDirs) {
+                    void openFolderInExplorer(dir);
+                  }
+                }
+              }}
+              className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold text-slate-800 dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+            >
+              <FolderOpen className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+              <span>{folderLabel}</span>
+            </button>
+            {(contextMenu.scope === "media-modal" ||
+              contextMenu.scope === "output-modal" ||
+              contextMenu.scope === "entry") && (
+              contextMenu.multiSelectActive ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const detail = { scope: contextMenu.scope };
+                    setContextMenu(null);
+                    window.dispatchEvent(new CustomEvent("omega:cancel-selection", { detail }));
+                  }}
+                  className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold text-slate-800 dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+                  <span>{tr("Cancelar seleção", "Cancel selection")}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const detail = { path: contextMenu.path, scope: contextMenu.scope };
+                    setContextMenu(null);
+                    window.dispatchEvent(new CustomEvent("omega:select-file", { detail }));
+                  }}
+                  className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold text-slate-800 dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <Square className="w-4 h-4 text-sky-500 shrink-0" aria-hidden="true" />
+                  <span>{tr("Seleção múltipla", "Multi-select")}</span>
+                </button>
+              )
+            )}
+            {contextMenu.scope !== "status" && !isRunning && !probing && (
+              <>
+                <div className="my-1 border-t border-slate-200 dark:border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    if (multiCount > 1) {
+                      setPendingConfirmation({
+                        title: tr(
+                          `Remover ${multiCount} itens do lote?`,
+                          `Remove ${multiCount} items from the batch?`,
+                        ),
+                        description: tr(
+                          "Os arquivos selecionados sairão apenas da fila do programa. Os arquivos originais no disco não serão alterados.",
+                          "Selected files will be removed from the app queue only. Original files on disk will not be modified.",
+                        ),
+                        confirmLabel: tr("Remover do lote", "Remove from batch"),
+                        destructive: true,
+                        action: () => {
+                          handleRemovePaths(targets);
+                          setEntryViewState((prev) => ({
+                            ...prev,
+                            selectedForRemoval: new Set(),
+                          }));
+                        },
+                      });
+                    } else {
+                      handleRemovePaths([targets[0]]);
+                    }
+                  }}
+                  className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/10 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {multiCount > 1
+                      ? tr(`Remover do lote (${multiCount})`, `Remove from batch (${multiCount})`)
+                      : tr("Remover do lote", "Remove from batch")}
+                  </span>
+                </button>
+              </>
+            )}
+          </div>,
+          contextMenu.container,
+        );
+      })()}
 
     </div>
   );

@@ -6,11 +6,12 @@ import { useI18n } from "../i18n";
 interface LossyWarningModalProps {
   open: boolean;
   allowLarger: boolean;
+  mp3TrackReductionCount: number;
   onCancel: () => void;
   onConfirm: (dontShowAgain: boolean) => void;
 }
 
-export function LossyWarningModal({ open, allowLarger, onCancel, onConfirm }: LossyWarningModalProps) {
+export function LossyWarningModal({ open, allowLarger, mp3TrackReductionCount, onCancel, onConfirm }: LossyWarningModalProps) {
   const { tr } = useI18n();
   const [dontShowAgain, setDontShowAgain] = useState(false);
 
@@ -41,10 +42,18 @@ export function LossyWarningModal({ open, allowLarger, onCancel, onConfirm }: Lo
                 "Your metadata (EXIF, GPS, dates, chapters) is preserved by default, and the Anti-Inflation Lock guarantees no file will ever be replaced by a larger output.",
               )}
             </p>
+            {mp3TrackReductionCount > 0 && (
+              <p className="text-sm font-semibold text-amber-800 dark:text-amber-300">
+                {tr(
+                  `MP3 usa apenas a primeira faixa de áudio. ${mp3TrackReductionCount} arquivo(s) têm mais de uma faixa. Escolha Opus para preservar todas.`,
+                  `MP3 includes only the first audio track. ${mp3TrackReductionCount} file(s) contain multiple tracks. Choose Opus to preserve them all.`,
+                )}
+              </p>
+            )}
           </div>
         </div>
 
-        <label className="flex items-center gap-2.5 pt-1 text-sm text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
+        {mp3TrackReductionCount === 0 && <label className="flex items-center gap-2.5 pt-1 text-sm text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
           <input
             type="checkbox"
             checked={dontShowAgain}
@@ -52,7 +61,7 @@ export function LossyWarningModal({ open, allowLarger, onCancel, onConfirm }: Lo
             className="w-4 h-4 rounded border-slate-300 dark:border-zinc-700 accent-emerald-600"
           />
           {tr("Não exibir novamente", "Don't show again")}
-        </label>
+        </label>}
 
         <div className="flex justify-end gap-2.5 pt-2">
           <button

@@ -17,13 +17,13 @@ export function OriginalActionSelect({ item, fallback, onChange, disabled }: {
   );
   return (
     <HoverTooltip content={tooltip}>
-      <select value={item.originalAction ?? ""} disabled={disabled}
+      <select value={item.originalAction === fallback ? "" : item.originalAction ?? ""} disabled={disabled}
         aria-label={tr("Destino do original", "Original file action") + " · " + item.relativePath}
         className="max-w-full rounded border border-slate-300 bg-paper dark:bg-zinc-800 dark:border-zinc-700 px-1 py-0.5 text-xs cursor-pointer"
         onChange={(e) => onChange(item.path, e.target.value === "copy" ? "copy" : e.target.value === "skip" ? "skip" : undefined)}>
         <option value="">{fallback === "copy" ? tr("Global · copiar", "Global · copy") : tr("Global · ignorar", "Global · skip")}</option>
-        <option value="copy">{tr("Copiar original", "Copy original")}</option>
-        <option value="skip">{tr("Ignorar na saída", "Skip in output")}</option>
+        {fallback !== "copy" && <option value="copy">{tr("Copiar original", "Copy original")}</option>}
+        {fallback !== "skip" && <option value="skip">{tr("Ignorar na saída", "Skip in output")}</option>}
       </select>
     </HoverTooltip>
   );

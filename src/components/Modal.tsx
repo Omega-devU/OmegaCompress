@@ -53,7 +53,12 @@ export function Modal({ title, onClose, children, alignTop = false }: {
         onClick={(event) => { if (event.target === event.currentTarget) onClose?.(); }}
         className={`flex min-h-full justify-center p-4 ${alignTop ? "items-start pt-[7dvh]" : "items-center"}`}
       >
-        {children}
+        <div
+          onClick={(event) => { if (event.target === event.currentTarget) onClose?.(); }}
+          className="modal-panel-in w-full flex justify-center"
+        >
+          {children}
+        </div>
       </div>
     </dialog>
   );

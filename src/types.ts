@@ -57,11 +57,12 @@ export type OriginalAction = "copy" | "skip";
 export type ConfigMode = "basic" | "advanced";
 // Serialized values describe compression strength. "high" maps to the lowest quality preset in the UI.
 export type QualityTier = "low" | "medium" | "high";
-export type VideoCodecFamily = "av1" | "hevc" | "vp9";
+export type VideoCodecFamily = "av1" | "hevc" | "vp9" | "h264";
 export type VideoRateMode = "crf" | "vbr";
 export type VideoOutputContainer = "auto" | "mp4" | "mkv" | "webm";
 export type VideoAudioCodecChoice = "auto" | "opus" | "aac" | "mp3" | "copy";
 export type ImageCodecChoice = "avif" | "webp" | "jpeg" | "png";
+export type ImageDenoiseLevel = "off" | "light" | "moderate";
 export type AudioCodecChoice = "opus" | "mp3";
 
 export interface MetadataOverrides {
@@ -93,10 +94,10 @@ export interface MediaConfig {
     selectedGpuEncoder: string | null;
     rateMode: VideoRateMode;
     multipass: boolean;
-    crfValue: number; // AV1 CPU: 28..48, AV1 GPU: 28..40, HEVC: 20..36, VP9: 30..42
+    crfValue: number; // AV1 CPU: 28..48, AV1 GPU: 28..40, HEVC: 20..36, H.264: 18..32, VP9: 30..42
     vbrKbps: number;
     adaptiveEffort?: number; // 10..90 (default 50) for heterogeneous resolution/FPS video batches
-    preset: number; // SVT-AV1 / x265: 5..9 (default 7), VP9: 2..4
+    preset: number; // SVT-AV1 CPU: 4..9 (default 6, 5 for <=720p), AMF: 5..8 (default 7), x265/x264/NVENC/QSV: 5..9 (default 7), VP9: 2..4 (default 4)
     maxFps: number | null;
     denoise: boolean;
     stripMetadata: boolean;
@@ -111,6 +112,7 @@ export interface MediaConfig {
     tier: QualityTier;
     bitrateKbps: number;
     useLegacyMp3: boolean;
+    mono?: boolean;
     stripMetadata: boolean;
     metadataOverrides: MetadataOverrides;
   };
@@ -120,6 +122,10 @@ export interface MediaConfig {
     tier: QualityTier;
     scaleMode?: ImageScaleMode;
     quality: number;
+    speed?: number;
+    denoise?: ImageDenoiseLevel;
+    maxAnimationFps?: number | null;
+    animationDeflicker?: boolean;
     avifLossless: boolean;
     pngColorBits?: number | null;
     keepOptimizedFormats?: boolean;
@@ -201,6 +207,7 @@ export interface ArchivePackConfig {
   password: string;
   passwordConfirm: string;
   archiveName: string;
+  volumeSizeMiB?: number | null;
 }
 
 export type DestinationKind = "another_folder" | "rename_omega" | "replace_originals";
@@ -213,11 +220,14 @@ export interface CustomPackSpec {
   level: number;
   encrypt?: boolean;
   password?: string;
+  /** Omitted inherits the batch limit. Null disables splitting for this archive. */
+  volumeSizeMiB?: number | null;
 }
 
 export interface FileOutputOverride {
   action: Exclude<FileOutputAction, "global">;
   customPack?: CustomPackSpec;
+  customBlockId?: string;
 }
 
 export type OutputFileOverrides = Record<string, FileOutputOverride>;
@@ -225,6 +235,10 @@ export type OutputFileOverrides = Record<string, FileOutputOverride>;
 export type OutputSplitMode = "none" | "by_type" | "by_extension";
 
 export type OutputBlockAction = "pack" | "loose" | "exclude";
+
+export interface CustomOutputBlock extends CustomPackSpec {
+  action?: OutputBlockAction;
+}
 
 export type OutputBlockRule =
   | { mode: "global" }
@@ -237,6 +251,7 @@ export interface OutputAdvancedConfig {
   blockRules: Record<string, OutputBlockRule>;
   detachedPaths: string[];
   fileOverrides: OutputFileOverrides;
+  customBlocks?: Record<string, CustomOutputBlock>;
 }
 
 export interface ArchiveOutputInfo {
@@ -244,6 +259,7 @@ export interface ArchiveOutputInfo {
   size_bytes: number;
   format: ArchiveFormat;
   item_count: number;
+  volume_count?: number;
 }
 
 export type DestinationMode =

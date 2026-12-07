@@ -1,4 +1,5 @@
 mod animation;
+mod animation_timing;
 mod avif_density;
 mod image_metadata;
 mod metadata_edit;
@@ -8,38 +9,6 @@ pub mod encoder;
 pub mod estimate;
 pub mod gpu;
 pub mod probe;
-
-#[allow(unused_imports)]
-pub use anti_inflation::{
-    cancel_media_batch, cleanup_media_temps, cleanup_media_temps_sync, evaluate_anti_inflation,
-    optimize_media_batch, GuardVerdict, OptimizationStatus, OptimizeBatchResult,
-    OptimizedMediaItem,
-};
-#[allow(unused_imports)]
-pub use encoder::{
-    audio_output_ext, build_audio_ffmpeg_args,
-    build_flac_picture_block_b64, build_image_args, build_video_ffmpeg_args,
-    build_video_ffmpeg_args_with_pass, image_output_ext, parse_ffmpeg_progress_line,
-    resolve_video_output_container, supports_cpu_two_pass_vbr, video_output_container,
-    video_output_ext_for_options, video_output_ext_for_probe, ImageCommandSpec, MediaProgressEvent,
-    OpusCoverInput, TwoPassMode,
-};
-#[allow(unused_imports)]
-pub use estimate::{
-    audio_effective_kbps, audio_target_kbps, basic_video_effective_crf, estimate_batch,
-    estimate_item, is_animated_gif, is_optimizable_image, is_optimizable_image_for_options,
-    video_resolution_crf_offset, AudioCodec, AudioOptions, BatchEstimate, FileMediaOverride,
-    ImageCodec, ImageOptions, ItemEstimate, MediaCompressionOptions, OutputContainerOverride,
-    QualityTier, VideoCodec, VideoOptions, VideoRateControl,
-};
-#[allow(unused_imports)]
-pub use gpu::detect_gpu;
-#[allow(unused_imports)]
-pub use probe::{
-    classify, has_bitmap_subs_or_attachments, is_interlaced, output_container, parse_ffprobe_json,
-    probe_file, scale_target, Category, MediaInfo, OutputContainer, ProbeResult, ScaleClass,
-    ScaleMode, StreamInfo,
-};
 
 use std::path::{Path, PathBuf};
 

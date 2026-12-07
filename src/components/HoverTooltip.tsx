@@ -1,4 +1,5 @@
-import { cloneElement, isValidElement, ReactNode, useEffect, useId, useRef, useState } from "react";
+import { cloneElement, isValidElement, ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 
 interface HoverTooltipProps {
@@ -17,9 +18,8 @@ export function HoverTooltip({
   const { tr } = useI18n();
   const tooltipId = useId();
   const [open, setOpen] = useState(false);
-  const [placeBelow, setPlaceBelow] = useState(false);
-  const [align, setAlign] = useState<"center" | "left" | "right">("center");
   const triggerRef = useRef<HTMLDivElement>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
   const timerRef = useRef<number | null>(null);
 
   function clearTimer() {
@@ -29,37 +29,14 @@ export function HoverTooltip({
     }
   }
 
-  function updatePlacement() {
-    const el = triggerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const clipParent = el.closest(".overflow-y-auto, .overflow-hidden, [role='dialog']");
-    const clipRect = clipParent
-      ? clipParent.getBoundingClientRect()
-      : { top: 0, left: 0, right: window.innerWidth, bottom: window.innerHeight };
-    const topSpace = Math.min(rect.top, rect.top - clipRect.top);
-    const leftSpace = Math.min(rect.left, rect.left - clipRect.left);
-    const rightSpace = Math.min(window.innerWidth - rect.right, clipRect.right - rect.right);
-
-    setPlaceBelow(topSpace < 115);
-    if (leftSpace < 175) {
-      setAlign("left");
-    } else if (rightSpace < 175) {
-      setAlign("right");
-    } else {
-      setAlign("center");
-    }
-  }
-
   function handleShow(immediate: boolean) {
     if (!content) return;
     clearTimer();
-    updatePlacement();
     if (immediate || delayMs <= 0) {
       setOpen(true);
     } else {
       timerRef.current = window.setTimeout(() => {
-        updatePlacement();
+        timerRef.current = null;
         setOpen(true);
       }, delayMs);
     }
@@ -74,24 +51,42 @@ export function HoverTooltip({
     return () => clearTimer();
   }, []);
 
+  useLayoutEffect(() => {
+    const trigger = triggerRef.current;
+    const tooltip = tooltipRef.current;
+    if (!open || !trigger || !tooltip) return;
+
+    const margin = 8;
+    const viewportWidth = document.documentElement.clientWidth;
+    const viewportHeight = document.documentElement.clientHeight;
+    const anchor = trigger.getBoundingClientRect();
+    const bubble = tooltip.getBoundingClientRect();
+    const above = anchor.top - margin - bubble.height;
+    const below = anchor.bottom + margin;
+    const preferredTop = above >= margin || anchor.top > viewportHeight - anchor.bottom ? above : below;
+    const center = anchor.left + (anchor.width - bubble.width) / 2;
+    tooltip.style.left = `${Math.max(margin, Math.min(center, viewportWidth - bubble.width - margin))}px`;
+    tooltip.style.top = `${Math.max(margin, Math.min(preferredTop, viewportHeight - bubble.height - margin))}px`;
+  }, [open, content]);
+
   useEffect(() => {
     if (!open) return;
+    const hide = () => setOpen(false);
     const dismiss = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      setOpen(false);
+      hide();
     };
     document.addEventListener("keydown", dismiss, true);
-    return () => document.removeEventListener("keydown", dismiss, true);
+    window.addEventListener("resize", hide);
+    window.addEventListener("scroll", hide, true);
+    return () => {
+      document.removeEventListener("keydown", dismiss, true);
+      window.removeEventListener("resize", hide);
+      window.removeEventListener("scroll", hide, true);
+    };
   }, [open]);
-
-  const alignClass =
-    align === "left"
-      ? "left-0"
-      : align === "right"
-        ? "right-0"
-        : "left-1/2 -translate-x-1/2";
 
   const child = isValidElement<{
     "aria-describedby"?: string;
@@ -131,18 +126,18 @@ export function HoverTooltip({
             "aria-describedby": [child.props["aria-describedby"], tooltipId].filter(Boolean).join(" "),
           })
         : children}
-      {content && (
+      {content && (open ? createPortal(
         <div
           id={tooltipId}
+          ref={tooltipRef}
           role="tooltip"
-          hidden={!open}
-          className={`pointer-events-none absolute z-50 w-max max-w-xs whitespace-pre-line rounded-xl border border-slate-700 bg-slate-900 text-zinc-50 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100 px-3 py-2 text-xs font-normal normal-case tracking-normal text-left leading-relaxed shadow-xl ${alignClass} ${
-            placeBelow ? "top-full mt-2" : "bottom-full mb-2"
-          }`}
+          className="tooltip-enter pointer-events-none fixed left-0 top-0 z-[90] w-max whitespace-pre-line rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-left text-xs font-normal leading-relaxed normal-case tracking-normal text-zinc-50 shadow-xl dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100 [overflow-wrap:anywhere]"
+          style={{ maxWidth: "min(20rem, calc(100vw - 16px))" }}
         >
           {content}
-        </div>
-      )}
+        </div>,
+        triggerRef.current?.closest("dialog[open]") ?? document.body,
+      ) : <div id={tooltipId} hidden>{content}</div>)}
     </div>
   );
 }

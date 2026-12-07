@@ -1,6 +1,6 @@
 import { PUBLIC_EDITION } from "../utils/edition";
-import { useState } from "react";
-import { Coffee, Cpu, HardDrive, Mail, MessageSquarePlus, Package, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Coffee, Cpu, ExternalLink, HardDrive, Mail, MessageSquarePlus, Package, RefreshCw, ShieldCheck, Zap } from "lucide-react";
 import { openExternalUrl } from "../api";
 import { useI18n } from "../i18n";
 
@@ -26,6 +26,16 @@ function formatEncoderLabel(enc: string): string {
       return "Intel Quick Sync (H.265 / HEVC)";
     case "hevc_amf":
       return "AMD AMF (H.265 / HEVC)";
+    case "h264_nvenc":
+      return "NVIDIA NVENC (H.264 / AVC)";
+    case "h264_qsv":
+      return "Intel Quick Sync (H.264 / AVC)";
+    case "h264_amf":
+      return "AMD AMF (H.264 / AVC)";
+    case "vp9_qsv":
+      return "Intel Quick Sync (VP9)";
+    case "vp9_vaapi":
+      return "VA-API (VP9)";
     default:
       return enc;
   }
@@ -35,6 +45,30 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
   const { tr } = useI18n();
   const [feedback, setFeedback] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
+  const [refreshSpinTick, setRefreshSpinTick] = useState(0);
+  const [refreshSpinning, setRefreshSpinning] = useState(false);
+  const refreshTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  function handleRefreshGpuClick() {
+    setRefreshSpinTick((prev) => prev + 1);
+    setRefreshSpinning(true);
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      setRefreshSpinning(false);
+    }, 520);
+    onRefreshGpu();
+  }
   const feedbackTemplate = tr(
     "Feedback sobre o OmegaCompress\n\nO que aconteceu ou o que você sugere?\n\nPassos ou exemplo (opcional):\n",
     "OmegaCompress feedback\n\nWhat happened or what would you suggest?\n\nSteps or example (optional):\n",
@@ -52,6 +86,8 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
   }
   const av1Encoders = gpuEncoders.filter((e) => e.startsWith("av1_"));
   const hevcEncoders = gpuEncoders.filter((e) => e.startsWith("hevc_"));
+  const h264Encoders = gpuEncoders.filter((e) => e.startsWith("h264_"));
+  const vp9Encoders = gpuEncoders.filter((e) => e.startsWith("vp9_"));
 
   return (
     <div className="space-y-5 max-w-3xl mx-auto">
@@ -70,7 +106,7 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
             </p>
           </div>
           <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-            {tr("Versão 0.6.0 Desktop", "Version 0.6.0 Desktop")}
+            {tr("Versão 0.7.0 Desktop", "Version 0.7.0 Desktop")}
           </span>
         </div>
 
@@ -96,17 +132,22 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
               )}
             </p>
           </div>
-          <span className="inline-flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/12 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+          <button
+            type="button"
+            onClick={() => void openExternalUrl("https://ko-fi.com/omega_dev")}
+            className="inline-flex items-center gap-2 rounded-xl border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 px-4 py-2 text-xs font-semibold text-amber-900 dark:text-amber-200 transition cursor-pointer"
+          >
             <Coffee className="size-4" aria-hidden="true" />
-            {tr("Ko-fi · Em breve", "Ko-fi · Coming soon")}
-          </span>
+            {tr("Apoiar no Ko-fi", "Support on Ko-fi")}
+            <ExternalLink className="size-3.5 opacity-80" aria-hidden="true" />
+          </button>
         </div>
       </section>
 
       {PUBLIC_EDITION && (
         <p className="rounded-xl border border-emerald-500/20 bg-emerald-500/8 p-4 text-sm">
-          {tr("Edição pública · AV1 por GPU quando disponível e VP9 por CPU. Arquivos HEIC, HEIF e vídeo HEVC podem ser copiados ou empacotados como arquivos comuns.",
-              "Public edition · GPU AV1 when available and CPU VP9. HEIC, HEIF and HEVC video files can be copied or archived as regular files.")}
+          {tr("Edição pública · AV1, VP9 e H.264 por GPU quando disponível. Arquivos HEIC, HEIF e vídeo HEVC podem ser copiados ou empacotados como arquivos comuns.",
+              "Public edition · GPU AV1, VP9 and H.264 when available. HEIC, HEIF and HEVC video files can be copied or archived as regular files.")}
         </p>
       )}
       {/* Hardware / GPU Detection */}
@@ -121,11 +162,22 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
 
           <button
             type="button"
+            data-refresh-gpu-btn
             disabled={gpuLoading}
-            onClick={onRefreshGpu}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            onClick={handleRefreshGpuClick}
+            className="group inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer transition-colors"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${gpuLoading ? "animate-spin" : ""}`} />
+            <RefreshCw
+              key={gpuLoading ? "loading" : refreshSpinTick}
+              className={`w-3.5 h-3.5 ${
+                gpuLoading
+                  ? "animate-spin"
+                  : refreshSpinning
+                    ? "refresh-icon-spin text-emerald-600 dark:text-emerald-400"
+                    : "transition-transform duration-200 ease-out group-hover:rotate-45 motion-reduce:transition-none motion-reduce:group-hover:rotate-0"
+              }`}
+              aria-hidden="true"
+            />
             {tr("Reverificar Hardware", "Re-scan Hardware")}
           </button>
         </div>
@@ -168,6 +220,42 @@ export function AboutTab({ gpuEncoders, gpuLoading, onRefreshGpu }: AboutTabProp
             )}
           </div>
           )}
+
+          <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/50 p-4 space-y-2">
+            <div className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
+              {tr("H.264 / AVC por GPU", "GPU H.264 / AVC")}
+            </div>
+            {h264Encoders.length > 0 ? (
+              <ul className="space-y-1 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                {h264Encoders.map((enc) => (
+                  <li key={enc}>• {formatEncoderLabel(enc)}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-sm text-slate-600 dark:text-zinc-400 flex items-center gap-2">
+                <Cpu className="w-4 h-4 shrink-0" />
+                {tr("Sem encoder H.264 por GPU (usará CPU)", "No GPU H.264 encoder (will use CPU)")}
+              </p>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/50 p-4 space-y-2">
+            <div className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
+              {tr("VP9 por GPU", "GPU VP9")}
+            </div>
+            {vp9Encoders.length > 0 ? (
+              <ul className="space-y-1 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                {vp9Encoders.map((enc) => (
+                  <li key={enc}>• {formatEncoderLabel(enc)}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-sm text-slate-600 dark:text-zinc-400 flex items-center gap-2">
+                <Cpu className="w-4 h-4 shrink-0" />
+                {tr("Sem encoder VP9 por GPU (usará CPU)", "No GPU VP9 encoder (will use CPU)")}
+              </p>
+            )}
+          </div>
         </div>
       </section>
 

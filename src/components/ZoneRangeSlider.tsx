@@ -64,8 +64,8 @@ export function getImageSliderZones(codec: ImageCodecChoice): SliderZoneSpec {
       };
     case "webp":
       return {
-        min: 40,
-        max: 95,
+        min: 1,
+        max: 100,
         step: 1,
         idealValue: 82,
         idealRange: [76, 88],
@@ -86,24 +86,66 @@ export function getImageSliderZones(codec: ImageCodecChoice): SliderZoneSpec {
   }
 }
 
+export function getImageSpeedSliderZones(codec: "avif" | "webp"): SliderZoneSpec {
+  if (codec === "webp") {
+    return {
+      min: 2,
+      max: 6,
+      step: 1,
+      idealValue: 6,
+      idealRange: [4, 6],
+      dangerLowEnd: 2,
+    };
+  }
+  return {
+    min: 3,
+    max: 8,
+    step: 1,
+    idealValue: 6,
+    idealRange: [5, 6],
+    dangerLowEnd: 3,
+    dangerHighStart: 8,
+  };
+}
+
 export function getVideoCrfSliderZones(
   codecFamily: VideoCodecFamily,
   isUsingGpu: boolean,
   outputLongSide = 1920,
 ): VideoCrfZoneSpec {
-  const rfMin = codecFamily === "vp9" ? 30 : codecFamily === "hevc" ? 20 : 28;
-  const rfMax = codecFamily === "vp9" ? 42 : codecFamily === "hevc" ? 36 : isUsingGpu ? 40 : 48;
+  const rfMin =
+    codecFamily === "vp9" ? 30 : codecFamily === "hevc" ? 20 : codecFamily === "h264" ? 18 : 28;
+  const rfMax =
+    codecFamily === "vp9"
+      ? 42
+      : codecFamily === "hevc"
+        ? 36
+        : codecFamily === "h264"
+          ? 32
+          : isUsingGpu
+            ? 40
+            : 48;
   const offset = videoResolutionCrfOffset(outputLongSide);
   const baseIdeal =
-    codecFamily === "vp9" ? 36 : codecFamily === "hevc" ? 28 : isUsingGpu ? 34 : 40;
+    codecFamily === "vp9"
+      ? 36
+      : codecFamily === "hevc"
+        ? 28
+        : codecFamily === "h264"
+          ? 24
+          : isUsingGpu
+            ? 34
+            : 40;
   const [baseGoodLow, baseGoodHigh] =
     codecFamily === "vp9"
       ? [34, 38]
       : codecFamily === "hevc"
         ? [26, 30]
-        : isUsingGpu
-          ? [32, 36]
-          : [37, 43];
+        : codecFamily === "h264"
+          ? [22, 26]
+          : isUsingGpu
+            ? [32, 36]
+            : [37, 43];
 
   const clampRf = (rf: number) => Math.min(rfMax, Math.max(rfMin, rf));
   const idealCrf = clampRf(baseIdeal + offset);
@@ -285,7 +327,14 @@ export function ZoneRangeSlider({
         )}
       </div>
         <span className="inline-flex w-5 shrink-0">
-          {defaultValue != null && value !== defaultValue && <ResetButton small disabled={disabled} onClick={() => onChange(defaultValue)} />}
+          <ResetButton
+            visible={defaultValue != null && value !== defaultValue}
+            small
+            disabled={disabled}
+            onClick={() => {
+              if (defaultValue != null) onChange(defaultValue);
+            }}
+          />
         </span>
       </div>
       {(leftLabel || idealLabel || rightLabel) && (
@@ -296,7 +345,7 @@ export function ZoneRangeSlider({
               type="button"
               disabled={disabled}
               onClick={() => onChange(idealValue)}
-              className="shrink-0 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+              className="shrink-0 px-1.5 py-0.5 -mx-1.5 -my-0.5 rounded font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
             >
               {idealLabel}
             </button>

@@ -21,6 +21,8 @@ import {
   takePendingViewerTarget,
 } from "../api";
 import { ArchiveListing, ExtractConflictPolicy, FsListing, ThemeMode } from "../types";
+import { installScrollbarDoubleClickJump } from "../utils/scrollbarJump";
+import { type UiScaleMode } from "./SettingsTab";
 import {
   ARCHIVE_DIALOG_EXTENSIONS,
   getBasename,
@@ -30,6 +32,18 @@ import {
 import { ArchiveBrowser } from "./ArchiveBrowser";
 
 const THEME_STORAGE_KEY = "omegacompress_theme";
+const UI_SCALE_STORAGE_KEY = "omega_ui_scale";
+
+function applyStoredUiScale() {
+  const saved = localStorage.getItem(UI_SCALE_STORAGE_KEY) as UiScaleMode | null;
+  const pxMap: Record<UiScaleMode, string> = {
+    compact: "14.4px",
+    default: "16px",
+    large: "17.6px",
+    xlarge: "19.2px",
+  };
+  document.documentElement.style.fontSize = (saved && pxMap[saved]) || "16px";
+}
 
 function readStoredTheme(): ThemeMode {
   const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -69,15 +83,57 @@ export function ArchiveViewerWindow() {
   const extractionId = useRef<number | null>(null);
   const pendingPasswordAction = useRef<((password: string | null) => Promise<void>) | null>(null);
   const actionBusy = useRef(false);
+  const themeMountedRef = useRef(false);
 
   // Sync Dark/Light theme with main window via localStorage
+  useEffect(() => {
+    const blockContextMenu = (e: MouseEvent) => e.preventDefault();
+    window.addEventListener("contextmenu", blockContextMenu);
+    const uninstallScrollbarJump = installScrollbarDoubleClickJump();
+    applyStoredUiScale();
+    const onScaleStorage = (e: StorageEvent) => {
+      if (e.key === UI_SCALE_STORAGE_KEY) {
+        applyStoredUiScale();
+      }
+    };
+    window.addEventListener("storage", onScaleStorage);
+    return () => {
+      window.removeEventListener("contextmenu", blockContextMenu);
+      window.removeEventListener("storage", onScaleStorage);
+      uninstallScrollbarJump();
+    };
+  }, []);
+
   useEffect(() => {
     const root = document.documentElement;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
 
     const apply = () => {
       const shouldDark = theme === "dark" || (theme === "system" && mq.matches);
-      root.classList.toggle("dark", shouldDark);
+      if (!themeMountedRef.current) {
+        themeMountedRef.current = true;
+        root.classList.toggle("dark", shouldDark);
+        return;
+      }
+      if (shouldDark === root.classList.contains("dark")) return;
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      type DocWithVt = Document & {
+        startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+      };
+      const startVt = (document as DocWithVt).startViewTransition?.bind(document);
+      if (!reducedMotion && startVt) {
+        root.setAttribute("data-theme-vt", "fade");
+        const vt = startVt(() => {
+          root.classList.toggle("dark", shouldDark);
+        });
+        vt.finished.finally(() => {
+          if (root.getAttribute("data-theme-vt") === "fade") {
+            root.removeAttribute("data-theme-vt");
+          }
+        });
+      } else {
+        root.classList.toggle("dark", shouldDark);
+      }
     };
 
     const onStorage = (e: StorageEvent) => {
@@ -116,12 +172,9 @@ export function ArchiveViewerWindow() {
   const handlePasswordOrGenericError = useCallback(
     (err: unknown, attemptedPassword: string | null): boolean => {
       const parsed = parseCommandError(err);
-      const lower = parsed.message.toLowerCase();
       if (
         parsed.code === "PasswordRequired" ||
-        parsed.code === "WrongPassword" ||
-        lower.includes("password") ||
-        lower.includes("encrypted")
+        parsed.code === "WrongPassword"
       ) {
         setPasswordRequired(true);
         if (attemptedPassword !== null || parsed.code === "WrongPassword") {
@@ -129,7 +182,11 @@ export function ArchiveViewerWindow() {
         }
         return true;
       }
-      setError(parsed.message);
+      setPasswordRequired(false);
+      const incomplete = /unexpected end of (?:archive|data)/i.test(parsed.message);
+      setError(incomplete
+        ? tr("Pacote incompleto. Verifique se todas as partes estão na mesma pasta.", "Incomplete archive. Check that all volumes are in the same folder.")
+        : parsed.message);
       return false;
     },
     [tr],
@@ -306,28 +363,16 @@ export function ArchiveViewerWindow() {
           if (isArchivePath(dropped)) {
             void openArchiveRef.current(dropped, null);
           } else {
-            listFsDirectory(dropped)
-              .then((res) => {
-                cleanupPreviewTemp().catch(() => {});
-                setArchivePath(null);
-                setPendingArchivePath(null);
-                setListing(null);
-                setPassword(null);
-                setPasswordRequired(false);
-                setPasswordError(null);
-                setError(null);
-                setStatus(null);
-                setLastExtractedDir(null);
-                setFsListing(res);
-              })
-              .catch(() => {
+            browsePcFolderRef.current(dropped).then((ok) => {
+              if (!ok && !disposed) {
                 setError(
                   tr(
                     "Solte um pacote compactado (.zip, .7z, .zst, .zstd, .tar.zst, .rar...) ou uma pasta para explorar.",
                     "Drop a compressed archive (.zip, .7z, .zst, .zstd, .tar.zst, .rar...) or a folder to browse.",
                   ),
                 );
-              });
+              }
+            });
           }
         }
       })
@@ -456,7 +501,7 @@ export function ArchiveViewerWindow() {
         : tr("Sistema", "System");
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="h-dvh flex flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
       {isDragging && (
         <div className="fixed inset-0 z-50 pointer-events-none flex items-center justify-center bg-emerald-950/55 backdrop-blur-xs p-6">
           <div className="rounded-3xl border-2 border-dashed border-emerald-400 bg-zinc-900/95 px-8 py-6 text-center shadow-2xl space-y-2 max-w-md">
@@ -542,7 +587,7 @@ export function ArchiveViewerWindow() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5">
+      <main className="flex-1 min-h-0 flex flex-col w-full max-w-6xl mx-auto px-4 sm:px-6 py-4">
         <ArchiveBrowser
           listing={listing}
           fsListing={fsListing}

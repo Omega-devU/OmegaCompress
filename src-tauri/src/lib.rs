@@ -42,6 +42,7 @@ fn has_archive_extension(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let lower = lower.strip_suffix(".001").unwrap_or(&lower);
     [
         ".tar.zst",
         ".tar.zstd",
@@ -626,6 +627,7 @@ pub struct CollectedInput {
     pub size_bytes: u64,
     pub modified_at_ms: Option<i64>,
     pub archive_sample_ratio: Option<f64>,
+    pub known_document: bool,
 }
 
 // Bound disk reads and compression work when importing a directory.
@@ -731,6 +733,7 @@ fn collect_recursive(
                 size_bytes: metadata.len(),
                 modified_at_ms: modified_at_ms(&metadata),
                 archive_sample_ratio: archive_sample_ratio(&path, metadata.len()),
+                known_document: media::probe::is_known_document_or_text_extension(&path.to_string_lossy()),
             });
         } else {
             out.skip(&path, "unsupported_type");
@@ -757,6 +760,7 @@ async fn collect_input_files(paths: Vec<String>) -> Result<InputCollection, Stri
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| raw.clone());
                 out.files.push(CollectedInput {
+                    known_document: media::probe::is_known_document_or_text_extension(&raw),
                     path: raw,
                     relative_path: rel,
                     size_bytes: meta.len(),
@@ -1095,9 +1099,11 @@ mod tests {
         ]).await.unwrap();
         assert_eq!(result.files.len(), 1);
         assert_eq!(Path::new(&result.files[0].path), present);
+        assert!(result.files[0].known_document);
         let modified = result.files[0].modified_at_ms.expect("folder import includes the modification time");
         let direct = collect_input_files(vec![present.to_string_lossy().into_owned()]).await.unwrap();
         assert_eq!(direct.files[0].modified_at_ms, Some(modified));
+        assert!(direct.files[0].known_document);
         assert_eq!(result.skipped.len(), 1);
         assert_eq!(Path::new(&result.skipped[0].path), missing);
         assert!(!result.skipped[0].reason.is_empty());

@@ -5,11 +5,14 @@ import {
   computeSuggestedVideoVbrKbps,
   DEFAULT_IMAGE_PIXEL_CEILING,
   defaultCrf,
+  defaultImageSpeedForCodec,
   effectiveVideoLongSide,
+  formatVideoCodecLabel,
   getLowerExtension,
+  getVideoPresetSpec,
   isAlreadyOptimizedImageFormat,
+  isAnimatedImageItem,
   imagePreservationHint,
-  imagePreservationLabel,
   imageExceedsPixelCeiling,
   imagePixelCeiling,
   keepsEfficientMedia,
@@ -22,7 +25,9 @@ import {
   probeVideoLongSide,
   resolutionTierDisplay,
   resolutionTierRank,
+  supportsAnimatedImageControls,
 } from "../utils/media";
+import { AnimatedImageControls } from "./AnimatedImageControls";
 import { ImagePixelCeilingInput } from "./ImagePixelCeilingInput";
 import { PngColorControls } from "./PngColorControls";
 import { HoverTooltip } from "./HoverTooltip";
@@ -30,18 +35,36 @@ import { MediaThumbnail } from "./MediaThumbnail";
 import { ChangeOriginalAction, OriginalActionSelect } from "./OriginalActionSelect";
 import { Modal } from "./Modal";
 import { QualityPresets } from "./QualityPresets";
+import { ResetButton } from "./ResetButton";
+import { SlidingPillTrack } from "./SlidingPillTrack";
 import {
   AlertTriangle,
   ArrowDownZA,
   ArrowUpAZ,
+  Check,
+  CheckSquare,
   ChevronDown,
   FlaskConical,
+  HelpCircle,
   Loader2,
   RotateCcw,
   SlidersHorizontal,
+  Square,
+  Trash2,
   X,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ImageFormatWarning } from "./ImageFormatWarning";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  getModalScrollMemory,
+  getModalViewSettings,
+  saveModalCollapsedKeys,
+  saveModalScrollMemory,
+  saveModalViewSettings,
+  type PrimaryGroupMode,
+  type SortDir,
+  type SortField,
+} from "../utils/modalScrollMemory";
 import { friendlyGpuName, matchingGpuEncoders, openFileWithOs, sampleEstimateSingle } from "../api";
 import { useI18n } from "../i18n";
 import {
@@ -51,9 +74,11 @@ import {
   ConfigMode,
   FileMediaOverride,
   ImageCodecChoice,
+  ImageDenoiseLevel,
   InputFileItem,
   ItemEstimate,
   MediaConfig,
+  OriginalAction,
   ScaleClass,
   VideoAudioCodecChoice,
   VideoCodecFamily,
@@ -63,6 +88,7 @@ import { formatBytes, formatPercentSaved, getBasename } from "../utils/format";
 import {
   getAudioSliderZones,
   getImageSliderZones,
+  getImageSpeedSliderZones,
   getVideoCrfSliderZones,
   ZoneRangeSlider,
 } from "./ZoneRangeSlider";
@@ -71,12 +97,24 @@ interface PerFileMediaEditorModalProps {
   open: boolean;
   onClose: () => void;
   initialPrimaryGroup?: "resolution" | "fps" | null;
+  filter?: CategoryFilter;
+  onChangeFilter?: (next: CategoryFilter) => void;
   files: InputFileItem[];
   gpuEncoders: string[];
   config: MediaConfig;
   onChange: (next: MediaConfig) => void;
   onOriginalAction: ChangeOriginalAction;
   onToggleFileIncluded: (path: string, included: boolean) => void;
+  onSetPathsIncluded?: (paths: string[], included: boolean, originalAction?: OriginalAction) => void;
+  onRemovePaths?: (paths: string[]) => void;
+  onMultiSelectStateChange?: (active: boolean, selectedPaths: string[]) => void;
+  onRequestConfirm?: (request: {
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    destructive?: boolean;
+    action: () => void;
+  }) => void;
   estimate: BatchEstimate | null;
   estimating?: boolean;
   onSampleSingleItem?: (item: InputFileItem) => Promise<void>;
@@ -85,9 +123,6 @@ interface PerFileMediaEditorModalProps {
 }
 
 type CategoryFilter = "all" | "Video" | "Audio" | "Image";
-type SortField = "added" | "name" | "date" | "size";
-type SortDir = "asc" | "desc";
-type PrimaryGroupMode = "resolution" | "fps" | null;
 
 const SCALE_CLASSES: { value: ScaleClass; label: string }[] = [
   { value: "P2160", label: "2160p (4K)" },
@@ -145,12 +180,18 @@ export function PerFileMediaEditorModal({
   open,
   onClose,
   initialPrimaryGroup = null,
+  filter: controlledFilter,
+  onChangeFilter,
   files,
   gpuEncoders,
   config,
   onChange,
   onOriginalAction,
   onToggleFileIncluded,
+  onSetPathsIncluded,
+  onRemovePaths,
+  onMultiSelectStateChange,
+  onRequestConfirm,
   estimate,
   estimating = false,
   onSampleSingleItem,
@@ -159,17 +200,98 @@ export function PerFileMediaEditorModal({
 }: PerFileMediaEditorModalProps) {
   const { tr, lang } = useI18n();
   const [query, setQuery] = useState("");
-  const [sortField, setSortField] = useState<SortField>("added");
-  const [sortDir, setSortDir] = useState<SortDir>("asc");
-  const [separateByType, setSeparateByType] = useState(true);
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
-  const [primaryGroup, setPrimaryGroup] = useState<PrimaryGroupMode>(null);
-  const [subdivideCross, setSubdivideCross] = useState(false);
-  const [subdivideExactDims, setSubdivideExactDims] = useState(false);
+  const [sortField, setSortField] = useState<SortField>(() => getModalViewSettings("media")?.sortField ?? "added");
+  const [sortDir, setSortDir] = useState<SortDir>(() => getModalViewSettings("media")?.sortDir ?? "asc");
+  const [separateByType, setSeparateByType] = useState(() => getModalViewSettings("media")?.separateByType ?? true);
+  const [separateAnimated, setSeparateAnimated] = useState(() => getModalViewSettings("media")?.separateAnimated ?? false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(
+    () => new Set(getModalScrollMemory("media")?.collapsedKeys ?? []),
+  );
+
+  useEffect(() => {
+    saveModalCollapsedKeys("media", collapsedGroups);
+  }, [collapsedGroups]);
+  const [primaryGroup, setPrimaryGroup] = useState<PrimaryGroupMode>(() =>
+    initialPrimaryGroup ?? getModalViewSettings("media")?.primaryGroup ?? null);
+  const [subdivideCross, setSubdivideCross] = useState(() =>
+    Boolean(initialPrimaryGroup) || (getModalViewSettings("media")?.subdivideCross ?? false));
+  const [subdivideExactDims, setSubdivideExactDims] = useState(() => getModalViewSettings("media")?.subdivideExactDims ?? false);
+  useEffect(() => {
+    if (!open) return;
+    saveModalViewSettings("media", {
+      sortField, sortDir, separateByType, separateAnimated, primaryGroup, subdivideCross, subdivideExactDims,
+    });
+  }, [open, sortField, sortDir, separateByType, separateAnimated, primaryGroup, subdivideCross, subdivideExactDims]);
   const [openGroupEditKey, setOpenGroupEditKey] = useState<string | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
+  const [bulkCustomizeOpen, setBulkCustomizeOpen] = useState(false);
+  const [hasMultiSelectChanges, setHasMultiSelectChanges] = useState(false);
+  const multiSelectSnapshotRef = useRef<{
+    config: MediaConfig;
+    includedState: Map<string, { included: boolean; originalAction?: OriginalAction }>;
+  } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [resetAllSpinning, setResetAllSpinning] = useState(false);
+  const [resetAllSpinKey, setResetAllSpinKey] = useState(0);
+  const resetAllTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [spinningGroupKey, setSpinningGroupKey] = useState<string | null>(null);
+  const [groupSpinKey, setGroupSpinKey] = useState(0);
+  const groupSpinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [renderBudget, setRenderBudget] = useState(() =>
+    Math.max(50, getModalScrollMemory("media")?.renderBudget ?? 50),
+  );
+  const renderBudgetRef = useRef(renderBudget);
+  renderBudgetRef.current = renderBudget;
+  const pendingJumpBottomRef = useRef<ScrollBehavior | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetAllTimerRef.current) clearTimeout(resetAllTimerRef.current);
+      if (groupSpinTimerRef.current) clearTimeout(groupSpinTimerRef.current);
+    };
+  }, []);
+
+  function triggerResetAllSpin() {
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    if (resetAllTimerRef.current) clearTimeout(resetAllTimerRef.current);
+    setResetAllSpinning(true);
+    setResetAllSpinKey((k) => k + 1);
+    resetAllTimerRef.current = setTimeout(() => {
+      setResetAllSpinning(false);
+      resetAllTimerRef.current = null;
+    }, 420);
+  }
+
+  function triggerGroupSpin(groupKey: string) {
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    if (groupSpinTimerRef.current) clearTimeout(groupSpinTimerRef.current);
+    setSpinningGroupKey(groupKey);
+    setGroupSpinKey((k) => k + 1);
+    groupSpinTimerRef.current = setTimeout(() => {
+      setSpinningGroupKey(null);
+      groupSpinTimerRef.current = null;
+    }, 420);
+  }
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const estimateByPath = useMemo(() => new Map(estimate?.items.map((item) => [item.path, item])), [estimate]);
-  const [filter, setFilter] = useState<CategoryFilter>("all");
+  const [localFilter, setLocalFilter] = useState<CategoryFilter>("all");
+  const rawFilter = controlledFilter ?? localFilter;
+  const setFilter = (next: CategoryFilter) => {
+    setLocalFilter(next);
+    onChangeFilter?.(next);
+  };
   const locale = lang === "pt" ? "pt-BR" : "en";
   const dateFormat = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }), [locale]);
   const autoSampleAttemptedRef = useRef(new WeakSet<ItemEstimate>());
@@ -182,11 +304,151 @@ export function PerFileMediaEditorModal({
     }
   }, [open, initialPrimaryGroup]);
 
-  useEffect(() => {
-    if (primaryGroup === null) {
-      setOpenGroupEditKey(null);
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const configRef = useRef(config);
+  configRef.current = config;
+  const multiSelectModeRef = useRef(multiSelectMode);
+  multiSelectModeRef.current = multiSelectMode;
+
+  const captureMultiSelectSnapshot = () => {
+    const includedState = new Map<string, { included: boolean; originalAction?: OriginalAction }>();
+    for (const f of filesRef.current) {
+      if (f.probe.category !== "Other") {
+        includedState.set(f.path, { included: f.included, originalAction: f.originalAction });
+      }
     }
-  }, [primaryGroup]);
+    multiSelectSnapshotRef.current = {
+      config: {
+        ...configRef.current,
+        fileOverrides: configRef.current.fileOverrides
+          ? { ...configRef.current.fileOverrides }
+          : undefined,
+      },
+      includedState,
+    };
+  };
+
+  const enterMultiSelect = (initialPath?: string) => {
+    if (!multiSelectModeRef.current) {
+      captureMultiSelectSnapshot();
+      setHasMultiSelectChanges(false);
+      setMultiSelectMode(true);
+    }
+    if (initialPath) {
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        next.add(initialPath);
+        return next;
+      });
+      setSelectionAnchor(initialPath);
+    }
+  };
+
+  const cancelMultiSelect = () => {
+    const snap = multiSelectSnapshotRef.current;
+    if (snap) {
+      onChange(snap.config);
+      const restoreTrue: string[] = [];
+      const restoreFalseDefault: string[] = [];
+      const restoreFalseSkip: string[] = [];
+      for (const f of filesRef.current) {
+        if (f.probe.category === "Other") continue;
+        const orig = snap.includedState.get(f.path);
+        if (!orig) continue;
+        if (f.included !== orig.included || f.originalAction !== orig.originalAction) {
+          if (orig.included) {
+            restoreTrue.push(f.path);
+            if (f.originalAction !== orig.originalAction) {
+              onOriginalAction(f.path, orig.originalAction);
+            }
+          } else if (orig.originalAction === "skip") {
+            restoreFalseSkip.push(f.path);
+          } else {
+            restoreFalseDefault.push(f.path);
+            if (orig.originalAction !== undefined) {
+              onOriginalAction(f.path, orig.originalAction);
+            }
+          }
+        }
+      }
+      if (onSetPathsIncluded) {
+        if (restoreTrue.length > 0) onSetPathsIncluded(restoreTrue, true);
+        if (restoreFalseDefault.length > 0) onSetPathsIncluded(restoreFalseDefault, false, undefined);
+        if (restoreFalseSkip.length > 0) onSetPathsIncluded(restoreFalseSkip, false, "skip");
+      } else {
+        for (const p of restoreTrue) onToggleFileIncluded(p, true);
+        for (const p of restoreFalseDefault) onToggleFileIncluded(p, false);
+        for (const p of restoreFalseSkip) {
+          onToggleFileIncluded(p, false);
+          onOriginalAction(p, "skip");
+        }
+      }
+    }
+    multiSelectSnapshotRef.current = null;
+    setHasMultiSelectChanges(false);
+    setBulkCustomizeOpen(false);
+    setSelectedPaths(new Set());
+    setSelectionAnchor(null);
+    setMultiSelectMode(false);
+  };
+
+  const applyMultiSelect = () => {
+    multiSelectSnapshotRef.current = null;
+    setHasMultiSelectChanges(false);
+    setBulkCustomizeOpen(false);
+    setSelectedPaths(new Set());
+    setSelectionAnchor(null);
+    setMultiSelectMode(false);
+  };
+
+  useEffect(() => {
+    const onSelectEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ scope?: string; path?: string }>).detail;
+      if (!detail || detail.scope !== "media-modal" || !detail.path) return;
+      enterMultiSelect(detail.path);
+    };
+    const onCancelEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ scope?: string | null }>).detail;
+      if (detail?.scope !== "media-modal") return;
+      cancelMultiSelect();
+    };
+    window.addEventListener("omega:select-file", onSelectEvent);
+    window.addEventListener("omega:cancel-selection", onCancelEvent);
+    return () => {
+      window.removeEventListener("omega:select-file", onSelectEvent);
+      window.removeEventListener("omega:cancel-selection", onCancelEvent);
+    };
+  }, []);
+
+  useEffect(() => {
+    onMultiSelectStateChange?.(open && multiSelectMode, Array.from(selectedPaths));
+    return () => {
+      onMultiSelectStateChange?.(false, []);
+    };
+  }, [open, multiSelectMode, selectedPaths, onMultiSelectStateChange]);
+
+  useEffect(() => {
+    if (selectedPaths.size === 0) return;
+    const present = new Set(files.map((f) => f.path));
+    let changed = false;
+    const next = new Set<string>();
+    for (const p of selectedPaths) {
+      if (present.has(p)) next.add(p);
+      else changed = true;
+    }
+    if (changed) setSelectedPaths(next);
+  }, [files, selectedPaths]);
+
+  useEffect(() => {
+    if (!open || !multiSelectMode) {
+      multiSelectSnapshotRef.current = null;
+      setHasMultiSelectChanges(false);
+      setSelectedPaths(new Set());
+      setSelectionAnchor(null);
+      setBulkCustomizeOpen(false);
+    }
+  }, [open, multiSelectMode]);
 
   const videoBatchHomogeneity = useMemo(
     () => analyzeVideoBatchHomogeneity(files, config.video, Boolean(config.allowUpscale)),
@@ -208,15 +470,44 @@ export function PerFileMediaEditorModal({
     [mediaFiles],
   );
 
+  const hasAnimatedImages = useMemo(
+    () => mediaFiles.some((f) => isAnimatedImageItem(f)),
+    [mediaFiles],
+  );
+
+  const filter: CategoryFilter =
+    rawFilter !== "all" && counts[rawFilter] === 0 ? "all" : rawFilter;
+
   const filteredFiles = useMemo(() => {
     const search = query.trim().toLocaleLowerCase();
-    const matched = mediaFiles
-      .map((file, idx) => ({ file, idx }))
-      .filter(
-        ({ file }) =>
-          (filter === "all" || file.probe.category === filter) &&
-          getBasename(file.path).toLocaleLowerCase().includes(search),
-      );
+    const matched: {
+      file: InputFileItem;
+      idx: number;
+      basename: string;
+      ext: string;
+      animated: boolean;
+      resRank: number;
+      exactArea: number;
+      fps: number;
+    }[] = [];
+
+    for (let idx = 0; idx < mediaFiles.length; idx++) {
+      const file = mediaFiles[idx];
+      if (filter !== "all" && file.probe.category !== filter) continue;
+      const basename = getBasename(file.path);
+      if (search && !basename.toLocaleLowerCase().includes(search)) continue;
+      const dims = probeMediaDimensions(file.probe);
+      matched.push({
+        file,
+        idx,
+        basename,
+        ext: getLowerExtension(file.path),
+        animated: isAnimatedImageItem(file),
+        resRank: dims ? resolutionTierRank(dims.longSide) : 0,
+        exactArea: dims ? dims.width * dims.height : 0,
+        fps: file.probe.category === "Video" ? (probeVideoFps(file.probe) ?? 0) : -1,
+      });
+    }
 
     const byName = new Intl.Collator(locale, { numeric: true });
     const catRank: Record<Category, number> = { Image: 0, Video: 1, Audio: 2, Other: 3 };
@@ -230,35 +521,46 @@ export function PerFileMediaEditorModal({
       if (separateByType) {
         const catDiff = catRank[a.probe.category] - catRank[b.probe.category];
         if (catDiff !== 0) return catDiff;
-        const extDiff = byName.compare(getLowerExtension(a.path), getLowerExtension(b.path));
+      }
+
+      // Optional animated vs static image split
+      if (separateAnimated && a.probe.category === "Image" && b.probe.category === "Image") {
+        if (leftWrap.animated !== rightWrap.animated) {
+          return leftWrap.animated ? -1 : 1;
+        }
+      }
+
+      if (separateByType && leftWrap.ext !== rightWrap.ext) {
+        const extDiff = byName.compare(leftWrap.ext, rightWrap.ext);
         if (extDiff !== 0) return extDiff;
       }
 
       // 2. Optional Resolution / FPS primary grouping & cross subdivision
-      const dimsA = probeMediaDimensions(a.probe);
-      const dimsB = probeMediaDimensions(b.probe);
-      const resRankA = dimsA ? resolutionTierRank(dimsA.longSide) : 0;
-      const resRankB = dimsB ? resolutionTierRank(dimsB.longSide) : 0;
-      const exactAreaA = dimsA ? dimsA.width * dimsA.height : 0;
-      const exactAreaB = dimsB ? dimsB.width * dimsB.height : 0;
-      const fpsA = a.probe.category === "Video" ? (probeVideoFps(a.probe) ?? 0) : -1;
-      const fpsB = b.probe.category === "Video" ? (probeVideoFps(b.probe) ?? 0) : -1;
-
       if (primaryGroup === "resolution") {
-        if (resRankA !== resRankB) return (resRankB - resRankA);
-        if (subdivideExactDims && exactAreaA !== exactAreaB) return (exactAreaB - exactAreaA);
-        if (subdivideCross && fpsA !== fpsB) return (fpsB - fpsA);
+        if (leftWrap.resRank !== rightWrap.resRank) return rightWrap.resRank - leftWrap.resRank;
+        if (subdivideExactDims && leftWrap.exactArea !== rightWrap.exactArea) {
+          return rightWrap.exactArea - leftWrap.exactArea;
+        }
+        if (subdivideCross && leftWrap.fps !== rightWrap.fps) return rightWrap.fps - leftWrap.fps;
       } else if (primaryGroup === "fps") {
-        if (fpsA !== fpsB) return (fpsB - fpsA);
-        if (subdivideCross && resRankA !== resRankB) return (resRankB - resRankA);
-        if (subdivideExactDims && exactAreaA !== exactAreaB) return (exactAreaB - exactAreaA);
+        if (leftWrap.fps !== rightWrap.fps) return rightWrap.fps - leftWrap.fps;
+        if (subdivideCross && leftWrap.resRank !== rightWrap.resRank) {
+          return rightWrap.resRank - leftWrap.resRank;
+        }
+        if (subdivideExactDims && leftWrap.exactArea !== rightWrap.exactArea) {
+          return rightWrap.exactArea - leftWrap.exactArea;
+        }
       }
 
       // 3. Sort criterion within group
-      const names = byName.compare(getBasename(a.path), getBasename(b.path));
+      const names = byName.compare(leftWrap.basename, rightWrap.basename);
       switch (sortField) {
         case "added":
           return (leftWrap.idx - rightWrap.idx) * dirSign;
+        case "compress": {
+          const incDiff = (a.included ? 0 : 1) - (b.included ? 0 : 1);
+          return incDiff * dirSign || names;
+        }
         case "name":
           return names * dirSign;
         case "size":
@@ -281,11 +583,184 @@ export function PerFileMediaEditorModal({
     sortField,
     sortDir,
     separateByType,
+    separateAnimated,
     primaryGroup,
     subdivideCross,
     subdivideExactDims,
     locale,
   ]);
+
+  const showFpsOptions = filter !== "Image" && counts.Video > 0;
+  const showAnimatedOption =
+    filter === "Image" || (filter === "all" && hasAnimatedImages);
+  const effectiveSeparateAnimated = showAnimatedOption && separateAnimated;
+  const effectivePrimaryGroup: PrimaryGroupMode =
+    !showFpsOptions && primaryGroup === "fps" ? null : primaryGroup;
+  const effectiveSubdivideCross =
+    effectivePrimaryGroup === "resolution" ? (showFpsOptions && subdivideCross) : subdivideCross;
+
+  const groups = useMemo(() => {
+    const out: { key: string; label: string | null; items: InputFileItem[] }[] = [];
+    for (const item of filteredFiles) {
+      let label: string | null = null;
+      if (separateByType || effectiveSeparateAnimated || effectivePrimaryGroup !== null) {
+        const parts: string[] = [];
+        if (separateByType) {
+          const ext = getLowerExtension(item.path).toUpperCase();
+          const cat =
+            item.probe.category === "Video"
+              ? tr("Vídeo", "Video")
+              : item.probe.category === "Audio"
+                ? tr("Áudio", "Audio")
+                : tr("Imagem", "Image");
+          parts.push(ext ? `${cat} · ${ext}` : cat);
+        }
+        if (effectiveSeparateAnimated && item.probe.category === "Image") {
+          parts.push(
+            isAnimatedImageItem(item)
+              ? tr("Animada", "Animated")
+              : tr("Estática", "Static"),
+          );
+        }
+        const dims = probeMediaDimensions(item.probe);
+        const fps = item.probe.category === "Video" ? probeVideoFps(item.probe) : null;
+
+        if (effectivePrimaryGroup === "resolution") {
+          if (dims) {
+            const tierStr = resolutionTierDisplay(dims.longSide, lang === "en");
+            const exactStr = subdivideExactDims ? ` (${dims.width}×${dims.height})` : "";
+            parts.push(`${tierStr}${exactStr}`);
+          } else {
+            parts.push(tr("Sem resolução (Áudio)", "No resolution (Audio)"));
+          }
+          if (effectiveSubdivideCross && fps != null) {
+            parts.push(`${fps} fps`);
+          }
+        } else if (effectivePrimaryGroup === "fps") {
+          if (fps != null) {
+            parts.push(`${fps} fps`);
+          } else if (item.probe.category === "Image") {
+            parts.push(tr("Imagem estática", "Static image"));
+          } else {
+            parts.push(tr("Sem FPS (Áudio)", "No FPS (Audio)"));
+          }
+          if (effectiveSubdivideCross && dims) {
+            parts.push(resolutionTierDisplay(dims.longSide, lang === "en"));
+          }
+          if (subdivideExactDims && dims) {
+            parts.push(`${dims.width}×${dims.height}`);
+          }
+        }
+        label = parts.join(" · ");
+      }
+
+      const last = out[out.length - 1];
+      if (!last || last.label !== label) {
+        out.push({
+          key: `${label ?? "all"}::${out.length}`,
+          label,
+          items: [item],
+        });
+      } else {
+        last.items.push(item);
+      }
+    }
+    return out;
+  }, [
+    filteredFiles,
+    separateByType,
+    effectiveSeparateAnimated,
+    effectivePrimaryGroup,
+    effectiveSubdivideCross,
+    subdivideExactDims,
+    lang,
+    tr,
+  ]);
+
+  const didFilterMountRef = useRef(false);
+  useEffect(() => {
+    if (!didFilterMountRef.current) {
+      didFilterMountRef.current = true;
+      return;
+    }
+    setRenderBudget(50);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+      saveModalScrollMemory("media", 0, 50);
+    }
+  }, [
+    query,
+    filter,
+    sortField,
+    sortDir,
+    separateByType,
+    effectiveSeparateAnimated,
+    effectivePrimaryGroup,
+    effectiveSubdivideCross,
+    subdivideExactDims,
+  ]);
+
+  useEffect(() => {
+    if (!multiSelectMode) return;
+    const visibleSet = new Set(filteredFiles.map((f) => f.path));
+    setSelectedPaths((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (visibleSet.has(p)) next.add(p);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setSelectionAnchor((prev) => (prev && visibleSet.has(prev) ? prev : null));
+  }, [multiSelectMode, filteredFiles]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const saved = getModalScrollMemory("media");
+    const el = scrollContainerRef.current;
+    if (!el || !saved) return;
+    el.scrollTop = saved.scrollTop;
+    const raf = window.requestAnimationFrame(() => {
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = saved.scrollTop;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open]);
+
+  useLayoutEffect(() => {
+    const behavior = pendingJumpBottomRef.current;
+    if (!behavior) return;
+    pendingJumpBottomRef.current = null;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  }, [renderBudget, filteredFiles.length]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onJumpBottom = (event: Event) => {
+      event.preventDefault();
+      const behavior =
+        (event as CustomEvent<{ behavior?: ScrollBehavior }>).detail?.behavior ?? "smooth";
+      if (renderBudgetRef.current >= filteredFiles.length) {
+        el.scrollTo({ top: el.scrollHeight, behavior });
+        return;
+      }
+      pendingJumpBottomRef.current = behavior;
+      setRenderBudget(filteredFiles.length);
+    };
+    el.addEventListener("omega:scroll-jump-bottom", onJumpBottom);
+    return () => {
+      el.removeEventListener("omega:scroll-jump-bottom", onJumpBottom);
+      if (el.clientHeight > 0) {
+        saveModalScrollMemory("media", el.scrollTop, renderBudgetRef.current);
+      }
+    };
+  }, [filteredFiles.length]);
 
   // A new estimate for this file can be sampled. Changes to other files keep
   // the current estimate object and do not restart a failed or completed sample.
@@ -327,67 +802,105 @@ export function PerFileMediaEditorModal({
     onChange({ ...config, fileOverrides: nextMap });
   };
 
-  const showFpsOptions = filter !== "Image" && counts.Video > 0;
-  const effectivePrimaryGroup: PrimaryGroupMode =
-    !showFpsOptions && primaryGroup === "fps" ? null : primaryGroup;
-  const effectiveSubdivideCross =
-    effectivePrimaryGroup === "resolution" ? (showFpsOptions && subdivideCross) : subdivideCross;
   const allowUpscale = Boolean(config.allowUpscale);
 
-  const categoryTypeLabel = (item: InputFileItem) => {
-    const ext = getLowerExtension(item.path).toUpperCase();
-    const cat =
-      item.probe.category === "Video"
-        ? tr("Vídeo", "Video")
-        : item.probe.category === "Audio"
-          ? tr("Áudio", "Audio")
-          : tr("Imagem", "Image");
-    return ext ? `${cat} · ${ext}` : cat;
-  };
+  const selectedList = Array.from(selectedPaths);
+  const filteredByPath = new Map(filteredFiles.map((f) => [f.path, f]));
+  const selectedItems = selectedList
+    .map((p) => filteredByPath.get(p) ?? mediaFiles.find((f) => f.path === p))
+    .filter((f): f is InputFileItem => Boolean(f));
+  const selectedCategories = new Set(selectedItems.map((f) => f.probe.category));
+  const singleSelectedCategory =
+    selectedItems.length > 0 && selectedCategories.size === 1
+      ? selectedItems[0].probe.category
+      : null;
 
-  const buildItemGroupLabel = (item: InputFileItem): string | null => {
-    if (!separateByType && effectivePrimaryGroup === null) return null;
-    const parts: string[] = [];
-    if (separateByType) {
-      parts.push(categoryTypeLabel(item));
+  function setBatchIncluded(paths: string[], included: boolean, originalAction?: OriginalAction) {
+    if (disabled || paths.length === 0) return;
+    if (onSetPathsIncluded) {
+      onSetPathsIncluded(paths, included, originalAction);
+      return;
     }
-    const dims = probeMediaDimensions(item.probe);
-    const fps = item.probe.category === "Video" ? probeVideoFps(item.probe) : null;
+    for (const p of paths) {
+      onToggleFileIncluded(p, included);
+      if (originalAction !== undefined) onOriginalAction(p, originalAction);
+    }
+  }
 
-    if (effectivePrimaryGroup === "resolution") {
-      if (dims) {
-        const tierStr = resolutionTierDisplay(dims.longSide, lang === "en");
-        const exactStr = subdivideExactDims ? ` (${dims.width}×${dims.height})` : "";
-        parts.push(`${tierStr}${exactStr}`);
-      } else {
-        parts.push(tr("Sem resolução (Áudio)", "No resolution (Audio)"));
-      }
-      if (effectiveSubdivideCross && fps != null) {
-        parts.push(`${fps} fps`);
-      }
-    } else if (effectivePrimaryGroup === "fps") {
-      if (fps != null) {
-        parts.push(`${fps} fps`);
-      } else if (item.probe.category === "Image") {
-        parts.push(tr("Imagem estática", "Static image"));
-      } else {
-        parts.push(tr("Sem FPS (Áudio)", "No FPS (Audio)"));
-      }
-      if (effectiveSubdivideCross && dims) {
-        parts.push(resolutionTierDisplay(dims.longSide, lang === "en"));
-      }
-      if (subdivideExactDims && dims) {
-        parts.push(`${dims.width}×${dims.height}`);
-      }
+  function toggleRowSelected(path: string, shiftKey: boolean) {
+    if (!shiftKey || !selectionAnchor) {
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
+        return next;
+      });
+      setSelectionAnchor(path);
+      return;
     }
-    return parts.join(" · ");
-  };
+    const anchorIdx = filteredFiles.findIndex((f) => f.path === selectionAnchor);
+    const targetIdx = filteredFiles.findIndex((f) => f.path === path);
+    if (anchorIdx < 0 || targetIdx < 0) {
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        next.add(path);
+        return next;
+      });
+      setSelectionAnchor(path);
+      return;
+    }
+    const [from, to] = anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
+    const shouldAdd = !selectedPaths.has(path);
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      for (let i = from; i <= to; i++) {
+        if (shouldAdd) next.add(filteredFiles[i].path);
+        else next.delete(filteredFiles[i].path);
+      }
+      return next;
+    });
+    setSelectionAnchor(path);
+  }
+
+  function requestRemoveSelected() {
+    if (disabled || !onRemovePaths || selectedItems.length === 0) return;
+    const paths = selectedItems.map((i) => i.path);
+    const count = paths.length;
+    const perform = () => {
+      onRemovePaths(paths);
+      setSelectedPaths(new Set());
+      setSelectionAnchor(null);
+      setBulkCustomizeOpen(false);
+    };
+    if (onRequestConfirm) {
+      onRequestConfirm({
+        title:
+          count === 1
+            ? tr("Remover 1 mídia do lote?", "Remove 1 media item from the batch?")
+            : tr(`Remover ${count} mídias do lote?`, `Remove ${count} media items from the batch?`),
+        description: tr(
+          "Os arquivos selecionados sairão completamente da fila do programa. Os arquivos originais no disco não serão alterados nem excluídos.",
+          "Selected files will be removed completely from the app queue. Original files on disk will not be modified or deleted.",
+        ),
+        confirmLabel: tr("Remover do lote", "Remove from batch"),
+        destructive: true,
+        action: perform,
+      });
+    } else {
+      perform();
+    }
+  }
 
   const sortDirLabel = (() => {
     if (sortField === "added") {
       return sortDir === "asc"
         ? tr("Mais antigos", "Oldest first")
         : tr("Mais recentes", "Newest first");
+    }
+    if (sortField === "compress") {
+      return sortDir === "asc"
+        ? tr("Comprimir primeiro", "Compress first")
+        : tr("Original primeiro", "Original first");
     }
     if (sortField === "size") {
       return sortDir === "asc"
@@ -407,20 +920,24 @@ export function PerFileMediaEditorModal({
       <div
         className="w-full max-w-4xl max-h-[86vh] flex flex-col rounded-2xl border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 shadow-2xl overflow-hidden"
       >
+        {/* Elevated Modal Header & Filter Controls */}
+        <div className="relative z-10 shrink-0 border-b-2 border-slate-300/80 dark:border-zinc-700/90 shadow-[0_6px_18px_-6px_rgba(0,0,0,0.22)] dark:shadow-[0_10px_24px_-8px_rgba(0,0,0,0.65)] bg-paper dark:bg-zinc-900">
         {/* Modal Header */}
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+        <div className={`px-5 ${multiSelectMode ? "py-2.5" : "py-4"} border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 transition-[padding] duration-150`}>
           <div className="flex items-center gap-2.5 min-w-0">
             <SlidersHorizontal className="w-5 h-5 text-emerald-500 shrink-0" />
             <div className="min-w-0">
               <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100 truncate">
                 {tr("Edição Individual por Arquivo", "Per-File Individual Editor")}
               </h3>
-              <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
-                {tr(
-                  "Ao personalizar um arquivo, ele recebe uma cópia das configurações atuais. Selecione Global para acompanhar as alterações gerais.",
-                  "Customizing a file copies the current settings. Select Global to follow later changes to shared settings.",
-                )}
-              </p>
+              {!multiSelectMode && (
+                <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
+                  {tr(
+                    "Ao personalizar um arquivo, ele recebe uma cópia das configurações atuais. Selecione Global para acompanhar as alterações gerais.",
+                    "Customizing a file copies the current settings. Select Global to follow later changes to shared settings.",
+                  )}
+                </p>
+              )}
             </div>
           </div>
 
@@ -473,106 +990,167 @@ export function PerFileMediaEditorModal({
               <span>{tr("Separar por tipo de arquivo", "Separate by file type")}</span>
             </label>
 
-            {customCount > 0 && (
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => setConfirmReset(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                {tr(
-                  `Restaurar todos (${customCount})`,
-                  `Reset all (${customCount})`,
-                )}
-              </button>
-            )}
+            {(customCount > 0 || resetAllSpinning) && (() => {
+              const exiting = customCount === 0 && resetAllSpinning;
+              return (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  tabIndex={exiting ? -1 : undefined}
+                  aria-hidden={exiting ? true : undefined}
+                  onClick={() => {
+                    if (!exiting) setConfirmReset(true);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50 ${
+                    exiting ? "pointer-events-none reset-btn-exit" : ""
+                  }`}
+                >
+                  <RotateCcw
+                    key={resetAllSpinKey}
+                    className={resetAllSpinning ? "w-3.5 h-3.5 reset-icon-spin text-emerald-600 dark:text-emerald-400" : "w-3.5 h-3.5"}
+                    aria-hidden="true"
+                  />
+                  {tr(
+                    `Restaurar todos (${customCount})`,
+                    `Reset all (${customCount})`,
+                  )}
+                </button>
+              );
+            })()}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-2.5 border-b border-slate-200/70 dark:border-zinc-800/70 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              aria-label={tr("Buscar mídia", "Search media")}
-              placeholder={tr("Buscar mídia", "Search media")}
-              className="rounded-lg border border-slate-300 px-2.5 py-1.5 dark:border-zinc-700 bg-paper dark:bg-zinc-900"
-            />
-            <div className="inline-flex items-center gap-1.5">
-              <span className="text-slate-500 dark:text-zinc-400 font-medium">
-                {separateByType || effectivePrimaryGroup !== null
-                  ? tr("Dentro do grupo", "Within each group")
-                  : tr("Ordenar", "Sort")}
-              </span>
-              <select
-                aria-label={tr("Ordenar por", "Sort by")}
-                value={sortField}
-                onChange={(event) => setSortField(event.target.value as SortField)}
-                className="rounded-lg border border-slate-300 bg-paper px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900 cursor-pointer"
-              >
-                <option value="added">{tr("Ordem de importação", "Import order")}</option>
-                <option value="name">{tr("Nome", "Name")}</option>
-                <option value="date">{tr("Data de modificação", "Date modified")}</option>
-                <option value="size">{tr("Tamanho", "Size")}</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
-                title={tr("Inverter direção da ordenação", "Invert sort direction")}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 px-2.5 py-1.5 font-semibold text-slate-700 dark:text-zinc-200 cursor-pointer"
-              >
-                {sortDir === "asc" ? (
-                  <ArrowUpAZ className="w-3.5 h-3.5 text-emerald-500" />
-                ) : (
-                  <ArrowDownZA className="w-3.5 h-3.5 text-emerald-500" />
-                )}
-                <span>{sortDirLabel}</span>
-              </button>
+        <div className="flex flex-col gap-2 px-5 py-2.5 border-b border-slate-200/70 dark:border-zinc-800/70 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                aria-label={tr("Buscar mídia", "Search media")}
+                placeholder={tr("Buscar mídia", "Search media")}
+                className="rounded-lg border border-slate-300 px-2.5 py-1.5 dark:border-zinc-700 bg-paper dark:bg-zinc-900"
+              />
+              <div className="inline-flex items-center gap-1.5">
+                <span className="text-slate-500 dark:text-zinc-400 font-medium">
+                  {separateByType || effectivePrimaryGroup !== null
+                    ? tr("Dentro do grupo", "Within each group")
+                    : tr("Ordenar", "Sort")}
+                </span>
+                <select
+                  aria-label={tr("Ordenar por", "Sort by")}
+                  value={sortField}
+                  onChange={(event) => setSortField(event.target.value as SortField)}
+                  className="rounded-lg border border-slate-300 bg-paper px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900 cursor-pointer"
+                >
+                  <option value="added">{tr("Ordem de importação", "Import order")}</option>
+                  <option value="compress">{tr("Comprimir / Original", "Compress / Original")}</option>
+                  <option value="name">{tr("Nome", "Name")}</option>
+                  <option value="date">{tr("Data de modificação", "Date modified")}</option>
+                  <option value="size">{tr("Tamanho", "Size")}</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+                  title={tr("Inverter direção da ordenação", "Invert sort direction")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 px-2.5 py-1.5 font-semibold text-slate-700 dark:text-zinc-200 cursor-pointer"
+                >
+                  {sortDir === "asc" ? (
+                    <ArrowUpAZ className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <ArrowDownZA className="w-3.5 h-3.5 text-emerald-500" />
+                  )}
+                  <span>{sortDirLabel}</span>
+                </button>
+              </div>
             </div>
+
+            <button
+              type="button"
+              disabled={disabled || mediaFiles.length === 0}
+              aria-pressed={multiSelectMode}
+              onClick={() => (multiSelectMode ? cancelMultiSelect() : enterMultiSelect())}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer disabled:opacity-45 shrink-0 ml-auto ${
+                multiSelectMode
+                  ? "border-emerald-500 bg-emerald-600 text-white shadow-xs"
+                  : "border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"
+              }`}
+              title={tr(
+                "Ativar seleção múltipla por caixas de seleção",
+                "Toggle multi-select checkbox mode",
+              )}
+            >
+              {multiSelectMode ? (
+                <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Square className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{tr("Seleção múltipla", "Multi-select")}</span>
+            </button>
           </div>
 
-          {/* 2-Block Resolution & FPS Grouping + Cross Subdivision */}
-          {filter !== "Audio" && (counts.Video > 0 || counts.Image > 0) && (() => {
+          {/* 2-Block Resolution & FPS Grouping + Cross Subdivision + Animated Images */}
+          {(filter !== "Audio" && (counts.Video > 0 || counts.Image > 0)) && (() => {
             const showFpsOptions = filter !== "Image" && counts.Video > 0;
             const effectivePrimaryGroup =
               !showFpsOptions && primaryGroup === "fps" ? null : primaryGroup;
             return (
-              <div className="flex flex-wrap items-center gap-2">
-                {/* Block 1: Primary group (Resolution, plus FPS only when videos can be shown) */}
-                <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-950/60 p-0.5 gap-0.5">
+              <div className="w-full flex flex-wrap items-center gap-2">
+                <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-950/60 p-1">
+                  <span className="px-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                    {tr("Separar por:", "Group by:")}
+                  </span>
                   <button
                     type="button"
                     aria-pressed={effectivePrimaryGroup === "resolution"}
                     onClick={() =>
                       setPrimaryGroup((cur) => (cur === "resolution" ? null : "resolution"))
                     }
-                    className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                    className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors cursor-pointer ${
                       effectivePrimaryGroup === "resolution"
                         ? "bg-emerald-600 text-white shadow-xs"
                         : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
                     }`}
                   >
-                    {tr("Separar por Resolução", "Group by Resolution")}
+                    {tr("Resolução", "Resolution")}
                   </button>
                   {showFpsOptions && (
                     <button
                       type="button"
                       aria-pressed={effectivePrimaryGroup === "fps"}
                       onClick={() => setPrimaryGroup((cur) => (cur === "fps" ? null : "fps"))}
-                      className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                      className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors cursor-pointer ${
                         effectivePrimaryGroup === "fps"
                           ? "bg-emerald-600 text-white shadow-xs"
                           : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
                       }`}
                     >
-                      {tr("Separar por FPS", "Group by FPS")}
+                      FPS
                     </button>
+                  )}
+                  {showAnimatedOption && (
+                    <span className="ms-0.5 border-s border-slate-300/80 ps-1.5 dark:border-zinc-700">
+                      <button
+                        type="button"
+                        aria-pressed={effectiveSeparateAnimated}
+                        onClick={() => setSeparateAnimated((cur) => !cur)}
+                        className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors cursor-pointer ${
+                          effectiveSeparateAnimated
+                            ? "bg-sky-600 text-white shadow-xs"
+                            : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
+                        }`}
+                        title={tr(
+                          "Separa imagens animadas (GIF, WebP animado, AVIF animado) das estáticas",
+                          "Separate animated images (GIF, animated WebP, animated AVIF) from static images",
+                        )}
+                      >
+                        {tr("Animadas / Estáticas", "Animated / Static")}
+                      </button>
+                    </span>
                   )}
                 </div>
 
-                {/* Block 2: Appears when one of Block 1's options is selected */}
+                {/* Block 2: Appears when Resolution/FPS is selected */}
                 {effectivePrimaryGroup !== null && (
                   <div className="inline-flex items-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-0.5 gap-1 px-2 py-0.5">
                     {(effectivePrimaryGroup === "fps" || showFpsOptions) && (
@@ -609,36 +1187,274 @@ export function PerFileMediaEditorModal({
           })()}
         </div>
 
+        {/* Bulk Multi-Select Toolbar */}
+        {multiSelectMode && (
+          <div className="bulk-bar-enter px-5 py-2.5 border-t border-emerald-500/30 bg-emerald-500/10 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="font-bold text-emerald-800 dark:text-emerald-300 tabular-nums">
+                  {selectedItems.length === 0
+                    ? tr("Selecione arquivos abaixo", "Select files below")
+                    : tr(
+                        `${selectedItems.length} arquivo(s) selecionado(s)`,
+                        `${selectedItems.length} file(s) selected`,
+                      )}
+                </span>
+                {filteredFiles.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allSel = filteredFiles.every((f) => selectedPaths.has(f.path));
+                      if (allSel) {
+                        setSelectedPaths(new Set());
+                        setSelectionAnchor(null);
+                      } else {
+                        setSelectedPaths(new Set(filteredFiles.map((f) => f.path)));
+                        setSelectionAnchor(filteredFiles[0]?.path ?? null);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded-md border border-emerald-500/40 bg-paper dark:bg-zinc-900 font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 cursor-pointer"
+                  >
+                    {filteredFiles.every((f) => selectedPaths.has(f.path))
+                      ? tr("Desmarcar todos", "Unselect all")
+                      : tr(`Selecionar todos (${filteredFiles.length})`, `Select all (${filteredFiles.length})`)}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                {hasMultiSelectChanges && (
+                  <HoverTooltip
+                    delayMs={250}
+                    content={tr("Aplicar alterações", "Apply changes")}
+                  >
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={applyMultiSelect}
+                      aria-label={tr("Aplicar alterações", "Apply changes")}
+                      className="w-7 h-7 inline-flex items-center justify-center rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs cursor-pointer disabled:opacity-50"
+                    >
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  </HoverTooltip>
+                )}
+
+                <HoverTooltip
+                  delayMs={250}
+                  content={tr("Cancelar seleção", "Cancel selection")}
+                >
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={cancelMultiSelect}
+                    aria-label={tr("Cancelar seleção", "Cancel selection")}
+                    className="w-7 h-7 inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-3.5 h-3.5 shrink-0" />
+                  </button>
+                </HoverTooltip>
+              </div>
+            </div>
+
+            {selectedItems.length > 0 && (
+              <div className="pt-2 border-t border-emerald-500/20 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {singleSelectedCategory && (
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      aria-pressed={bulkCustomizeOpen}
+                      onClick={() => setBulkCustomizeOpen((v) => !v)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        bulkCustomizeOpen
+                          ? "border-emerald-500 bg-emerald-600 text-white"
+                          : "border-emerald-500/40 bg-paper dark:bg-zinc-900 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15"
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                      <span>{tr("Personalizar selecionados", "Customize selected")}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => {
+                      const nextMap = { ...(config.fileOverrides ?? {}) };
+                      for (const item of selectedItems) delete nextMap[item.path];
+                      onChange({ ...config, fileOverrides: nextMap });
+                      setBatchIncluded(
+                        selectedItems.map((i) => i.path),
+                        true,
+                      );
+                      setHasMultiSelectChanges(true);
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                  >
+                    {tr("Comprimir (Global)", "Compress (Global)")}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => {
+                      setBulkCustomizeOpen(false);
+                      setBatchIncluded(
+                        selectedItems.map((i) => i.path),
+                        false,
+                      );
+                      setHasMultiSelectChanges(true);
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/15 font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-500/25 cursor-pointer disabled:opacity-50"
+                  >
+                    {tr("Manter original", "Keep original")}
+                  </button>
+                </div>
+
+                {onRemovePaths && (
+                  <div className="flex items-center shrink-0 ml-auto pl-2.5 border-l border-emerald-500/25">
+                    <HoverTooltip
+                      delayMs={250}
+                      content={tr("Remover selecionados do lote", "Remove selected from batch")}
+                    >
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={requestRemoveSelected}
+                        aria-label={tr("Remover selecionados do lote", "Remove selected from batch")}
+                        className="w-7 h-7 inline-flex items-center justify-center rounded-lg bg-red-600 hover:bg-red-500 text-white shadow-xs cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                      </button>
+                    </HoverTooltip>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {bulkCustomizeOpen && singleSelectedCategory && selectedItems.length > 0 && (() => {
+              const firstKey =
+                singleSelectedCategory === "Video"
+                  ? "video"
+                  : singleSelectedCategory === "Image"
+                    ? "image"
+                    : "audio";
+              const selectedVideos = singleSelectedCategory === "Video" ? selectedItems : [];
+              const firstOverride = selectedItems.find((i) => overrides[i.path]?.[firstKey])?.path;
+              const applyBulkPatch = (patch: Record<string, unknown>) => {
+                const nextMap = { ...(config.fileOverrides ?? {}) };
+                for (const item of selectedItems) {
+                  const existing = nextMap[item.path] ?? {};
+                  nextMap[item.path] = {
+                    ...existing,
+                    [firstKey]: {
+                      ...config[firstKey],
+                      ...(existing[firstKey] ?? {}),
+                      ...patch,
+                      enabled: true,
+                    },
+                  };
+                }
+                onChange({ ...config, fileOverrides: nextMap });
+                const needInclude = selectedItems.filter((i) => !i.included).map((i) => i.path);
+                if (needInclude.length > 0) setBatchIncluded(needInclude, true);
+                setHasMultiSelectChanges(true);
+              };
+
+              return (
+                <div className="panel-reveal rounded-xl border border-emerald-500/35 bg-paper dark:bg-zinc-900 p-3">
+                  {singleSelectedCategory === "Video" && (
+                    <VideoPerFileControls
+                      mode={config.mode}
+                      video={{ ...config.video, ...(firstOverride ? overrides[firstOverride]?.video : {}), enabled: true }}
+                      sourceLongSide={Math.max(...selectedVideos.map((v) => probeVideoLongSide(v.probe) ?? 1920))}
+                      sourceFps={Math.round(selectedVideos.reduce((acc, v) => acc + (probeVideoFps(v.probe) ?? 30), 0) / selectedVideos.length)}
+                      sourceKbps={null}
+                      gpuEncoders={gpuEncoders}
+                      allowUpscale={allowUpscale}
+                      zeroGain={false}
+                      disabled={disabled}
+                      onUpdate={applyBulkPatch}
+                    />
+                  )}
+                  {singleSelectedCategory === "Image" && (
+                    <ImagePerFileControls
+                      warningItems={selectedItems}
+                      mode={config.mode}
+                      image={{ ...config.image, ...(firstOverride ? overrides[firstOverride]?.image : {}), enabled: true }}
+                      allowUpscale={allowUpscale}
+                      zeroGain={false}
+                      disabled={disabled}
+                      onUpdate={applyBulkPatch}
+                    />
+                  )}
+                  {singleSelectedCategory === "Audio" && (
+                    <AudioPerFileControls
+                      mode={config.mode}
+                      audio={{ ...config.audio, ...(firstOverride ? overrides[firstOverride]?.audio : {}), enabled: true }}
+                      zeroGain={false}
+                      disabled={disabled}
+                      onUpdate={applyBulkPatch}
+                    />
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+        )}
+        </div>
+
         {/* File Rows */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3">
+        <div
+          ref={scrollContainerRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (el.clientHeight <= 0) return;
+            let nextBudget = renderBudget;
+            if (
+              renderBudget < filteredFiles.length &&
+              el.scrollTop + el.clientHeight >= el.scrollHeight - 500
+            ) {
+              nextBudget = Math.min(filteredFiles.length, renderBudget + 50);
+              setRenderBudget(nextBudget);
+            }
+            saveModalScrollMemory("media", el.scrollTop, nextBudget);
+          }}
+          className="flex-1 overflow-y-auto bg-slate-100/65 dark:bg-zinc-950/65 shadow-[inset_0_6px_12px_-8px_rgba(0,0,0,0.16)] dark:shadow-[inset_0_8px_16px_-8px_rgba(0,0,0,0.55)] p-4 sm:p-5 space-y-3"
+        >
           {filteredFiles.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500 dark:text-zinc-400">
               {tr("Nenhuma mídia nesta categoria.", "No media files in this category.")}
             </div>
           ) : (() => {
-            const groups: { key: string; label: string | null; items: InputFileItem[] }[] = [];
-            for (const item of filteredFiles) {
-              const label = buildItemGroupLabel(item);
-              const last = groups[groups.length - 1];
-              if (!last || last.label !== label) {
-                groups.push({
-                  key: `${label ?? "all"}::${groups.length}`,
-                  label,
-                  items: [item],
-                });
-              } else {
-                last.items.push(item);
-              }
-            }
+            let remainingBudget = renderBudget;
+            let totalExpandedCards = 0;
+            let renderedCards = 0;
 
-            return groups.map((group) => {
+            return (
+              <>
+                {groups.map((group) => {
               const groupVideos = group.items.filter((f) => f.probe.category === "Video");
               const groupImages = group.items.filter((f) => f.probe.category === "Image");
+              const groupAudios = group.items.filter((f) => f.probe.category === "Audio");
               const canEditGroupPattern =
-                effectivePrimaryGroup !== null &&
-                group.label !== null &&
-                (groupVideos.length > 0 || groupImages.length > 0);
+                group.label !== null && group.items.length > 0;
               const isGroupEditorOpen = canEditGroupPattern && openGroupEditKey === group.key;
+              const allGroupKeepOriginal = group.items.every((f) => !f.included);
+              const anyGroupCustom = group.items.some((f) => f.included && Boolean(overrides[f.path]));
+              const groupModeState: "keep_original" | "global" | "custom" = allGroupKeepOriginal
+                ? "keep_original"
+                : anyGroupCustom
+                  ? "custom"
+                  : "global";
+              const groupOriginalActions = new Set(
+                group.items.map((f) => f.originalAction ?? "default"),
+              );
+              const commonGroupOriginalAction: OriginalAction | "default" =
+                groupOriginalActions.size === 1
+                  ? (group.items[0]?.originalAction ?? "default")
+                  : "default";
 
               const fpsCounts = new Map<number, number>();
               if (effectivePrimaryGroup === "resolution" && !effectiveSubdivideCross) {
@@ -685,8 +1501,15 @@ export function PerFileMediaEditorModal({
                 enabled: true,
               };
 
+              const firstCustomAudio = groupAudios.find((a) => overrides[a.path]?.audio)?.path;
+              const groupAudioBase: MediaConfig["audio"] = {
+                ...config.audio,
+                ...(firstCustomAudio ? overrides[firstCustomAudio]?.audio ?? {} : {}),
+                enabled: true,
+              };
+
               const groupCustomCount = group.items.filter((i) => Boolean(overrides[i.path])).length;
-              const editablePatternCount = groupVideos.length + groupImages.length;
+              const editablePatternCount = group.items.length;
 
               const applyGroupVideoPatch = (patch: Partial<MediaConfig["video"]>) => {
                 const nextMap = { ...(config.fileOverrides ?? {}) };
@@ -702,6 +1525,8 @@ export function PerFileMediaEditorModal({
                   };
                 }
                 onChange({ ...config, fileOverrides: nextMap });
+                const needInclude = groupVideos.filter((v) => !v.included).map((v) => v.path);
+                if (needInclude.length > 0) setBatchIncluded(needInclude, true);
               };
 
               const applyGroupImagePatch = (patch: Partial<MediaConfig["image"]>) => {
@@ -721,9 +1546,86 @@ export function PerFileMediaEditorModal({
                   };
                 }
                 onChange({ ...config, fileOverrides: nextMap });
+                const needInclude = groupImages.filter((img) => !img.included).map((img) => img.path);
+                if (needInclude.length > 0) setBatchIncluded(needInclude, true);
+              };
+
+              const applyGroupAudioPatch = (patch: Partial<MediaConfig["audio"]>) => {
+                const nextMap = { ...(config.fileOverrides ?? {}) };
+                for (const a of groupAudios) {
+                  const existing = nextMap[a.path] ?? {};
+                  nextMap[a.path] = {
+                    ...existing,
+                    audio: {
+                      ...groupAudioBase,
+                      ...patch,
+                      enabled: true,
+                    },
+                  };
+                }
+                onChange({ ...config, fileOverrides: nextMap });
+                const needInclude = groupAudios.filter((a) => !a.included).map((a) => a.path);
+                if (needInclude.length > 0) setBatchIncluded(needInclude, true);
+              };
+
+              const setGroupMode = (nextMode: "global" | "custom" | "keep_original") => {
+                const allPaths = group.items.map((it) => it.path);
+                if (nextMode === "keep_original") {
+                  setBatchIncluded(allPaths, false);
+                  return;
+                }
+                if (nextMode === "global") {
+                  const nextMap = { ...(config.fileOverrides ?? {}) };
+                  for (const it of group.items) delete nextMap[it.path];
+                  onChange({ ...config, fileOverrides: nextMap });
+                  setBatchIncluded(allPaths, true);
+                  return;
+                }
+                // custom: materialize overrides if none exist yet so group enters Personalizar state immediately
+                const nextMap = { ...(config.fileOverrides ?? {}) };
+                const batchGpus = matchingGpuEncoders(gpuEncoders, groupVideoBase.codecFamily);
+                const batchUsingGpu =
+                  groupVideoBase.preferGpu && batchGpus.length > 0;
+                const batchActiveGpu = batchUsingGpu
+                  ? (groupVideoBase.selectedGpuEncoder && batchGpus.includes(groupVideoBase.selectedGpuEncoder)
+                      ? groupVideoBase.selectedGpuEncoder
+                      : batchGpus[0] ?? null)
+                  : null;
+                const globalPresetSpec = getVideoPresetSpec(groupVideoBase.codecFamily, batchUsingGpu, batchActiveGpu);
+                for (const it of group.items) {
+                  const existing = nextMap[it.path] ?? {};
+                  if (it.probe.category === "Video" && !existing.video) {
+                    const fileLongSide = effectiveVideoLongSide(
+                      probeVideoLongSide(it.probe),
+                      groupVideoBase.scaleMode,
+                      allowUpscale,
+                    );
+                    const filePresetSpec = getVideoPresetSpec(
+                      groupVideoBase.codecFamily,
+                      batchUsingGpu,
+                      batchActiveGpu,
+                      fileLongSide,
+                    );
+                    const nextPreset =
+                      groupVideoBase.preset === globalPresetSpec.defaultPreset
+                        ? filePresetSpec.defaultPreset
+                        : groupVideoBase.preset;
+                    nextMap[it.path] = {
+                      ...existing,
+                      video: { ...groupVideoBase, preset: nextPreset, enabled: true },
+                    };
+                  } else if (it.probe.category === "Image" && !existing.image) {
+                    nextMap[it.path] = { ...existing, image: { ...groupImageBase, enabled: true } };
+                  } else if (it.probe.category === "Audio" && !existing.audio) {
+                    nextMap[it.path] = { ...existing, audio: { ...groupAudioBase, enabled: true } };
+                  }
+                }
+                onChange({ ...config, fileOverrides: nextMap });
+                setBatchIncluded(allPaths, true);
               };
 
               const resetGroupOverrides = () => {
+                triggerGroupSpin(group.key);
                 const nextMap = { ...(config.fileOverrides ?? {}) };
                 for (const it of group.items) {
                   delete nextMap[it.path];
@@ -734,8 +1636,51 @@ export function PerFileMediaEditorModal({
               const collapsed = group.label !== null && collapsedGroups.has(group.key);
               return (
                 <Fragment key={group.key}>
-                  {group.label !== null && (
+                  {group.label !== null && (() => {
+                    const groupSelectedCount = multiSelectMode
+                      ? group.items.filter((it) => selectedPaths.has(it.path)).length
+                      : 0;
+                    const allGroupSelected =
+                      multiSelectMode &&
+                      group.items.length > 0 &&
+                      groupSelectedCount === group.items.length;
+                    const someGroupSelected =
+                      multiSelectMode &&
+                      groupSelectedCount > 0 &&
+                      groupSelectedCount < group.items.length;
+
+                    return (
                     <div className="pt-2 pb-1 flex flex-wrap items-center gap-2.5">
+                      {multiSelectMode && (
+                        <label
+                          onClick={(e) => e.stopPropagation()}
+                          title={tr("Selecionar todos deste grupo", "Select all in this group")}
+                          className="inline-flex items-center justify-center w-8 h-8 -ml-1 -my-1 rounded-lg hover:bg-emerald-500/15 cursor-pointer shrink-0 transition-colors"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={allGroupSelected}
+                            ref={(el) => {
+                              if (el) el.indeterminate = someGroupSelected;
+                            }}
+                            disabled={disabled}
+                            onChange={() => {
+                              setSelectedPaths((prev) => {
+                                const next = new Set(prev);
+                                if (allGroupSelected) {
+                                  for (const it of group.items) next.delete(it.path);
+                                } else {
+                                  for (const it of group.items) next.add(it.path);
+                                }
+                                return next;
+                              });
+                              if (group.items[0]) setSelectionAnchor(group.items[0].path);
+                            }}
+                            aria-label={tr(`Selecionar grupo ${group.label}`, `Select group ${group.label}`)}
+                            className="accent-emerald-600 checkbox-pop cursor-pointer"
+                          />
+                        </label>
+                      )}
                       <button type="button" aria-expanded={!collapsed}
                         onClick={() => setCollapsedGroups((current) => {
                           const next = new Set(current);
@@ -773,7 +1718,8 @@ export function PerFileMediaEditorModal({
                         </button>
                       )}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {isGroupEditorOpen && !collapsed && (
                     <div className="rounded-xl border border-emerald-500/45 bg-emerald-500/5 p-3.5 space-y-3">
@@ -784,61 +1730,126 @@ export function PerFileMediaEditorModal({
                             <span className="text-slate-900 dark:text-zinc-100">{group.label}</span>
                           </div>
                           <p className="text-[11px] text-slate-600 dark:text-zinc-400">
-                            {effectivePrimaryGroup === "resolution" && effectiveSubdivideCross
-                              ? editablePatternCount === 1
-                                ? tr(
-                                    "As alterações abaixo valem apenas para 1 arquivo com esta resolução e este FPS.",
-                                    "Changes below apply only to 1 file with this same resolution and FPS.",
-                                  )
-                                : tr(
-                                    `As alterações abaixo valem apenas para os ${editablePatternCount} arquivos com esta resolução e este FPS.`,
-                                    `Changes below apply only to the ${editablePatternCount} files with this same resolution and FPS.`,
-                                  )
-                              : effectivePrimaryGroup === "resolution"
-                                ? editablePatternCount === 1
-                                  ? tr(
-                                      "As alterações abaixo valem para 1 arquivo desta resolução.",
-                                      "Changes below apply to 1 file with this resolution.",
-                                    )
-                                  : tr(
-                                      `As alterações abaixo valem para todos os ${editablePatternCount} arquivos desta resolução.`,
-                                      `Changes below apply to all ${editablePatternCount} files with this resolution.`,
-                                    )
-                                : effectiveSubdivideCross
-                                  ? editablePatternCount === 1
-                                    ? tr(
-                                        "As alterações abaixo valem apenas para 1 vídeo com este FPS e resolução.",
-                                        "Changes below apply only to 1 video with this same FPS and resolution.",
-                                      )
-                                    : tr(
-                                        `As alterações abaixo valem apenas para os ${editablePatternCount} vídeos com este FPS e resolução.`,
-                                        `Changes below apply only to the ${editablePatternCount} videos with this same FPS and resolution.`,
-                                      )
-                                  : editablePatternCount === 1
-                                    ? tr(
-                                        "As alterações abaixo valem para 1 vídeo deste FPS.",
-                                        "Changes below apply to 1 video with this FPS.",
-                                      )
-                                    : tr(
-                                        `As alterações abaixo valem para todos os ${editablePatternCount} vídeos deste FPS.`,
-                                        `Changes below apply to all ${editablePatternCount} videos with this FPS.`,
-                                      )}
+                            {editablePatternCount === 1
+                              ? tr(
+                                  "As alterações abaixo valem para 1 arquivo deste grupo.",
+                                  "Changes below apply to 1 file in this group.",
+                                )
+                              : tr(
+                                  `As alterações abaixo valem para todos os ${editablePatternCount} arquivos deste grupo.`,
+                                  `Changes below apply to all ${editablePatternCount} files in this group.`,
+                                )}
                           </p>
                         </div>
-                        {groupCustomCount > 0 && (
-                          <button
-                            type="button"
-                            disabled={disabled}
-                            onClick={resetGroupOverrides}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 text-[11px] font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                        <div className="flex flex-wrap items-center gap-2">
+                          <SlidingPillTrack
+                            selection={groupModeState}
+                            indicatorClassName={`rounded-md shadow-xs ${
+                              groupModeState === "custom"
+                                ? "bg-emerald-600"
+                                : groupModeState === "keep_original"
+                                  ? "bg-amber-500"
+                                  : "bg-slate-900 dark:bg-zinc-100"
+                            }`}
+                            className="inline-flex rounded-lg border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-0.5 text-[11px] shrink-0"
                           >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>{tr("Restaurar grupo", "Reset group")}</span>
-                          </button>
-                        )}
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              aria-pressed={groupModeState === "global"}
+                              onClick={() => setGroupMode("global")}
+                              className={`relative z-10 px-2 py-0.5 rounded-md font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                                groupModeState === "global"
+                                  ? "text-white dark:text-zinc-900"
+                                  : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
+                              }`}
+                            >
+                              {tr("Global", "Global")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              aria-pressed={groupModeState === "custom"}
+                              onClick={() => setGroupMode("custom")}
+                              className={`relative z-10 px-2 py-0.5 rounded-md font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                                groupModeState === "custom"
+                                  ? "text-white"
+                                  : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
+                              }`}
+                            >
+                              {tr("Personalizar", "Custom")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              aria-pressed={groupModeState === "keep_original"}
+                              onClick={() => setGroupMode("keep_original")}
+                              className={`relative z-10 px-2 py-0.5 rounded-md font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                                groupModeState === "keep_original"
+                                  ? "text-slate-950"
+                                  : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
+                              }`}
+                            >
+                              {tr("Manter original", "Keep original")}
+                            </button>
+                          </SlidingPillTrack>
+
+                          {groupModeState === "keep_original" && (
+                            <select
+                              aria-label={tr("Ação ao manter original do grupo", "Group keep-original action")}
+                              disabled={disabled}
+                              value={commonGroupOriginalAction}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const nextAction: OriginalAction | undefined =
+                                  val === "default" ? undefined : (val as OriginalAction);
+                                setBatchIncluded(
+                                  group.items.map((it) => it.path),
+                                  false,
+                                  nextAction,
+                                );
+                              }}
+                              className="panel-reveal rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium cursor-pointer"
+                            >
+                              <option value="default">
+                                {config.originalAction === "skip"
+                                  ? tr("Global · ignorar", "Global · skip")
+                                  : tr("Global · copiar", "Global · copy")}
+                              </option>
+                              <option value="copy">{tr("Copiar original", "Copy original")}</option>
+                              <option value="skip">{tr("Ignorar na saída", "Skip in output")}</option>
+                            </select>
+                          )}
+
+                          {(groupCustomCount > 0 || spinningGroupKey === group.key) && (() => {
+                          const groupSpinning = spinningGroupKey === group.key;
+                          const exiting = groupCustomCount === 0 && groupSpinning;
+                          return (
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              tabIndex={exiting ? -1 : undefined}
+                              aria-hidden={exiting ? true : undefined}
+                              onClick={() => {
+                                if (!exiting) resetGroupOverrides();
+                              }}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 bg-paper dark:bg-zinc-900 text-[11px] font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50 ${
+                                exiting ? "pointer-events-none reset-btn-exit" : ""
+                              }`}
+                            >
+                              <RotateCcw
+                                key={groupSpinKey}
+                                className={groupSpinning ? "w-3 h-3 reset-icon-spin text-emerald-600 dark:text-emerald-400" : "w-3 h-3"}
+                                aria-hidden="true"
+                              />
+                              <span>{tr("Restaurar grupo", "Reset group")}</span>
+                            </button>
+                          );
+                        })()}
+                        </div>
                       </div>
 
-                      {groupVideos.length > 0 && (
+                      {groupModeState !== "keep_original" && groupVideos.length > 0 && (
                         <VideoPerFileControls
                           mode={config.mode}
                           video={groupVideoBase}
@@ -853,8 +1864,9 @@ export function PerFileMediaEditorModal({
                         />
                       )}
 
-                      {groupImages.length > 0 && (
+                      {groupModeState !== "keep_original" && groupImages.length > 0 && (
                         <ImagePerFileControls
+                          warningItems={groupImages}
                           mode={config.mode}
                           image={groupImageBase}
                           allowUpscale={allowUpscale}
@@ -863,10 +1875,26 @@ export function PerFileMediaEditorModal({
                           onUpdate={applyGroupImagePatch}
                         />
                       )}
+
+                      {groupModeState !== "keep_original" && groupAudios.length > 0 && (
+                        <AudioPerFileControls
+                          mode={config.mode}
+                          audio={groupAudioBase}
+                          zeroGain={false}
+                          disabled={disabled}
+                          onUpdate={applyGroupAudioPatch}
+                        />
+                      )}
                     </div>
                   )}
 
-                  {!collapsed && group.items.map((item) => {
+                  {!collapsed && (() => {
+                    totalExpandedCards += group.items.length;
+                    const visibleItems = remainingBudget > 0 ? group.items.slice(0, remainingBudget) : [];
+                    remainingBudget = Math.max(0, remainingBudget - visibleItems.length);
+                    renderedCards += visibleItems.length;
+                    return visibleItems;
+                  })().map((item) => {
                     const cat = item.probe.category;
                     const isFastAuto = isFastAutoSampleCandidate(item);
                     const isSamplingItem = Boolean(samplingItemPaths?.has(item.path));
@@ -898,12 +1926,15 @@ export function PerFileMediaEditorModal({
                       (minB >= orig || ((orig - minB) / orig) * 100 < 0.05);
 
                     const vStream = primaryVideoStream(item.probe);
+                    const originalVideoCodec = cat === "Video" ? formatVideoCodecLabel(vStream?.codec_name) : null;
                     const fileFps = cat === "Video" ? probeVideoFps(item.probe) : null;
                     const resizing = action === "convert" && imageExceedsPixelCeiling(item,
                       imagePixelCeiling(ov?.image?.scaleMode ?? config.image.scaleMode));
                     const isAlreadyOptImg = isAlreadyOptimizedImageFormat(item) && !resizing;
                     const effectiveKeepOpt =
                       ov?.image?.keepOptimizedFormats ?? config.image.keepOptimizedFormats ?? true;
+                    const keptByPolicy = item.included && (action === "copy" || action === "skip") &&
+                      ((isAlreadyOptImg && effectiveKeepOpt) || keepsEfficientMedia(item, config));
                     const metaSummary =
                       cat === "Video" && vStream?.width && vStream?.height
                         ? `${vStream.width}×${vStream.height}${item.probe.duration_s ? ` · ${Math.round(item.probe.duration_s)}s` : ""}`
@@ -970,7 +2001,6 @@ export function PerFileMediaEditorModal({
                         }
                       } else if (effVid.rateMode === "crf") {
                         const effUsingGpu =
-                          effVid.codecFamily !== "vp9" &&
                           effVid.preferGpu &&
                           matchingGpuEncoders(gpuEncoders, effVid.codecFamily).length > 0;
                         const crfZonesFile = getVideoCrfSliderZones(
@@ -1000,6 +2030,11 @@ export function PerFileMediaEditorModal({
                     }
 
                     const setMode = (nextMode: "global" | "custom" | "keep_original") => {
+                      if (nextMode === "custom" && ov?.image && isAlreadyOptImg && effectiveKeepOpt) {
+                        onToggleFileIncluded(item.path, true);
+                        setFileOverride(item.path, { ...ov, image: { ...ov.image, enabled: true, keepOptimizedFormats: false } });
+                        return;
+                      }
                       if (nextMode === modeState) return;
                       if (nextMode === "keep_original") {
                         onToggleFileIncluded(item.path, false);
@@ -1017,7 +2052,6 @@ export function PerFileMediaEditorModal({
                             config.video.codecFamily,
                           );
                           const batchUsingGpu =
-                            config.video.codecFamily !== "vp9" &&
                             config.video.preferGpu &&
                             batchGpus.length > 0;
                           const batchLongSide = batchRepresentativeVideoLongSide(
@@ -1039,8 +2073,34 @@ export function PerFileMediaEditorModal({
                             config.video.crfValue === batchIdealCrf
                               ? defaultCrf(config.video.codecFamily, batchUsingGpu, fileLongSide)
                               : config.video.crfValue;
+                          const batchActiveGpu = batchUsingGpu
+                            ? (config.video.selectedGpuEncoder &&
+                                batchGpus.includes(config.video.selectedGpuEncoder)
+                                ? config.video.selectedGpuEncoder
+                                : batchGpus[0] ?? null)
+                            : null;
+                          const globalPresetSpec = getVideoPresetSpec(
+                            config.video.codecFamily,
+                            batchUsingGpu,
+                            batchActiveGpu,
+                          );
+                          const filePresetSpec = getVideoPresetSpec(
+                            config.video.codecFamily,
+                            batchUsingGpu,
+                            batchActiveGpu,
+                            fileLongSide,
+                          );
+                          const nextPreset =
+                            config.video.preset === globalPresetSpec.defaultPreset
+                              ? filePresetSpec.defaultPreset
+                              : config.video.preset;
                           setFileOverride(item.path, {
-                            video: { ...config.video, crfValue: nextCrf, enabled: true },
+                            video: {
+                              ...config.video,
+                              crfValue: nextCrf,
+                              preset: nextPreset,
+                              enabled: true,
+                            },
                           });
                         } else if (cat === "Audio") {
                           setFileOverride(item.path, {
@@ -1058,20 +2118,27 @@ export function PerFileMediaEditorModal({
                       }
                     };
 
+                    const isCardSelected = multiSelectMode && selectedPaths.has(item.path);
+                    const isAnimatedImg = cat === "Image" && isAnimatedImageItem(item);
+
                     return (
                       <div
                         key={item.path}
+                        data-context-file-path={item.path}
+                        data-context-scope="media-modal"
                         onDoubleClick={(e) => {
                           if (
-                            e.target instanceof HTMLElement &&
+                            e.target instanceof Element &&
                             e.target.closest("button, input, select, textarea, a, label")
                           ) {
                             return;
                           }
                           void openFileWithOs(item.path);
                         }}
-                        className={`rounded-xl border p-3.5 space-y-3 transition-colors cursor-pointer ${
-                          modeState === "custom"
+                        className={`rounded-xl border p-3.5 space-y-3 transition-colors cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_92px] ${
+                          isCardSelected
+                            ? "border-emerald-500 bg-emerald-500/10 ring-1 ring-emerald-500/40"
+                            : modeState === "custom"
                             ? "border-emerald-500/45 bg-emerald-500/5"
                             : modeState === "keep_original"
                               ? "border-slate-200 dark:border-zinc-800 bg-slate-100/60 dark:bg-zinc-950/30 opacity-80"
@@ -1081,13 +2148,42 @@ export function PerFileMediaEditorModal({
                         {/* Top Row: Info + Estimate + 3-Way Mode Switch */}
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="flex min-w-0 flex-[1_1_15rem] items-center gap-2.5">
+                            {multiSelectMode && (
+                              <label
+                                onClick={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center justify-center w-9 h-9 -ml-2 -my-1.5 rounded-lg hover:bg-emerald-500/15 cursor-pointer shrink-0 transition-colors"
+                                title={tr("Selecionar arquivo", "Select file")}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isCardSelected}
+                                  disabled={disabled}
+                                  onChange={(e) =>
+                                    toggleRowSelected(
+                                      item.path,
+                                      e.nativeEvent instanceof MouseEvent && e.nativeEvent.shiftKey,
+                                    )
+                                  }
+                                  aria-label={getBasename(item.path)}
+                                  className="accent-emerald-600 checkbox-pop cursor-pointer"
+                                />
+                              </label>
+                            )}
                             <MediaThumbnail path={item.path} category={cat} size="md" title={tr("Clique duplo para abrir no aplicativo padrão", "Double-click to open in default app")} />
                             <div className="min-w-0">
-                              <div
-                                className="text-sm font-semibold text-slate-900 dark:text-zinc-100 truncate"
-                                title={`${item.path} (${tr("Clique duplo para abrir", "Double-click to open")})`}
-                              >
-                                {getBasename(item.path)}
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className="text-sm font-semibold text-slate-900 dark:text-zinc-100 truncate"
+                                  title={`${item.path} (${tr("Clique duplo para abrir", "Double-click to open")})`}
+                                >
+                                  {getBasename(item.path)}
+                                </span>
+                                {isAnimatedImg && (
+                                  <span className="shrink-0 px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[9px] font-bold uppercase tracking-wider">
+                                    {tr("Animada", "Animated")}
+                                  </span>
+                                )}
                               </div>
                               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-zinc-400">
                                 <span>{formatBytes(orig)}</span>
@@ -1097,6 +2193,15 @@ export function PerFileMediaEditorModal({
                                   </time>
                                 )}
                                 {metaSummary && <span title={item.probe.avif_density === "recompress" ? imagePreservationHint(item, tr) : undefined}>{metaSummary}</span>}
+                                {originalVideoCodec && (
+                                  <span
+                                    data-testid="per-file-original-video-codec"
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-700 dark:text-violet-300 border border-violet-500/20 text-[10px] font-semibold leading-none whitespace-nowrap"
+                                    title={tr("Codec original do vídeo", "Original video codec")}
+                                  >
+                                    {originalVideoCodec}
+                                  </span>
+                                )}
                                 {cat === "Video" && fileFps != null && (
                                   <span className="inline-flex items-center gap-1 whitespace-nowrap">
                                     <span>{fileFps} fps</span>
@@ -1120,6 +2225,10 @@ export function PerFileMediaEditorModal({
                                 {itemEst && action === "convert" && !itemEst.passthrough && (
                                   <>
                                     <span>→</span>
+                                    <HoverTooltip content={zeroGain ? tr(
+                                      "Use Manter original para guardar o arquivo sem converter. Em Personalizar, ajuste a qualidade ou a resolução para reduzir mais o tamanho. A redução pode causar mais perdas.",
+                                      "Use Keep original to retain the file without converting. Under Customize, adjust quality or resolution for a smaller result. This can reduce fidelity.",
+                                    ) : null} className="min-w-0">
                                     <span
                                       className={`truncate ${
                                         zeroGain
@@ -1137,6 +2246,7 @@ export function PerFileMediaEditorModal({
                                           : tr("sem ganho", "no gain")
                                         : formatPercentSaved(orig, minB)})
                                     </span>
+                                    </HoverTooltip>
                                   </>
                                 )}
                                 {action === "convert" && !itemEst?.passthrough && (
@@ -1156,7 +2266,17 @@ export function PerFileMediaEditorModal({
                                     </span>
                                   </span>
                                 )}
-                                {(action !== "convert" || itemEst?.passthrough) && (
+                                {keptByPolicy && (
+                                  <HoverTooltip content={tr(
+                                    "A opção de preservar mídias eficientes mantém o original. Selecione Personalizar para converter este arquivo ou desative a preservação global na aba Mídia.",
+                                    "The efficient-media setting preserves this original. Choose Customize to convert this file or disable global preservation in Media.",
+                                  )}>
+                                    <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                                      {action === "skip" ? tr("Ignorado por padrão", "Skipped by default") : tr("Preservado por padrão", "Preserved by default")}
+                                    </span>
+                                  </HoverTooltip>
+                                )}
+                                {!keptByPolicy && (action !== "convert" || itemEst?.passthrough) && (
                                   <span className="truncate italic opacity-80">
                                     {action === "metadata" ? tr("só metadados", "metadata only")
                                       : action === "skip" ? tr("ignorado na saída", "skipped in output")
@@ -1174,38 +2294,6 @@ export function PerFileMediaEditorModal({
                           </div>
 
                           <div className="flex w-fit max-w-full flex-wrap items-center gap-2">
-                            {isAlreadyOptImg && (
-                              <div className={item.included ? undefined : "invisible"}>
-                                <HoverTooltip
-                                  content={imagePreservationHint(item, tr)}
-                                >
-                                  <label className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300 cursor-pointer select-none">
-                                    <input
-                                      type="checkbox"
-                                      aria-label={imagePreservationLabel(item, tr)}
-                                      disabled={disabled || !item.included}
-                                      checked={effectiveKeepOpt}
-                                      onChange={(e) => {
-                                        const keep = e.target.checked;
-                                        setFileOverride(item.path, {
-                                          image: {
-                                            ...config.image,
-                                            ...(ov?.image ?? {}),
-                                            enabled: true,
-                                            keepOptimizedFormats: keep,
-                                          },
-                                        });
-                                      }}
-                                      className="accent-amber-500"
-                                    />
-                                    <span>
-                                      {imagePreservationLabel(item, tr)}
-                                    </span>
-                                  </label>
-                                </HoverTooltip>
-                              </div>
-                            )}
-
                             <div className="flex min-h-7 w-32 shrink-0 items-center justify-end">
                               {action !== "convert" && action !== "metadata" && (
                                 <OriginalActionSelect
@@ -1249,15 +2337,25 @@ export function PerFileMediaEditorModal({
                                 )}
                             </div>
 
-                            <div className="inline-flex rounded-lg border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-0.5 text-[11px] shrink-0">
+                            <SlidingPillTrack
+                              selection={modeState}
+                              indicatorClassName={`rounded-md shadow-xs ${
+                                modeState === "custom"
+                                  ? "bg-emerald-600"
+                                  : modeState === "keep_original"
+                                    ? "bg-amber-500"
+                                    : "bg-slate-900 dark:bg-zinc-100"
+                              }`}
+                              className="inline-flex rounded-lg border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-0.5 text-[11px] shrink-0"
+                            >
                               <button
                                 type="button"
                                 disabled={disabled}
                                 aria-pressed={modeState === "global"}
                                 onClick={() => setMode("global")}
-                                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer disabled:cursor-not-allowed ${
+                                className={`relative z-10 px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed ${
                                   modeState === "global"
-                                    ? "bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                                    ? "text-white dark:text-zinc-900"
                                     : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
                                 }`}
                               >
@@ -1268,9 +2366,9 @@ export function PerFileMediaEditorModal({
                                 disabled={disabled}
                                 aria-pressed={modeState === "custom"}
                                 onClick={() => setMode("custom")}
-                                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer disabled:cursor-not-allowed ${
+                                className={`relative z-10 px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed ${
                                   modeState === "custom"
-                                    ? "bg-emerald-600 text-white"
+                                    ? "text-white"
                                     : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
                                 }`}
                               >
@@ -1295,88 +2393,123 @@ export function PerFileMediaEditorModal({
                                   disabled={disabled}
                                   aria-pressed={modeState === "keep_original"}
                                   onClick={() => setMode("keep_original")}
-                                  className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer disabled:cursor-not-allowed ${
+                                  className={`relative z-10 px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed ${
                                     modeState === "keep_original"
-                                      ? "bg-amber-500 text-slate-950"
+                                      ? "text-slate-950"
                                       : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
                                   }`}
                                 >
                                   {tr("Manter original", "Keep original")}
                                 </button>
                               </HoverTooltip>
-                            </div>
+                            </SlidingPillTrack>
                           </div>
                         </div>
 
                         {/* Expanded Per-File Controls */}
-                        {modeState === "custom" && cat === "Video" && (
-                          <VideoPerFileControls
-                            mode={config.mode}
-                            video={{ ...config.video, ...(ov?.video ?? {}), enabled: true }}
-                            sourceLongSide={probeVideoLongSide(item.probe)}
-                            sourceFps={fileFps}
-                            sourceKbps={bitrate?.kbps ?? null}
-                            gpuEncoders={gpuEncoders}
-                            allowUpscale={allowUpscale}
-                            zeroGain={zeroGain}
-                            disabled={disabled}
-                            onUpdate={(patch) =>
-                              setFileOverride(item.path, {
-                                video: {
-                                  ...config.video,
-                                  ...(ov?.video ?? {}),
-                                  ...patch,
-                                  enabled: true,
-                                },
-                              })
-                            }
-                          />
-                        )}
+                        {modeState === "custom" && (
+                          <div className="panel-reveal">
+                            {cat === "Video" && (
+                              <VideoPerFileControls
+                                mode={config.mode}
+                                video={{ ...config.video, ...(ov?.video ?? {}), enabled: true }}
+                                sourceLongSide={probeVideoLongSide(item.probe)}
+                                sourceFps={fileFps}
+                                sourceKbps={bitrate?.kbps ?? null}
+                                gpuEncoders={gpuEncoders}
+                                allowUpscale={allowUpscale}
+                                zeroGain={zeroGain}
+                                disabled={disabled}
+                                onUpdate={(patch) =>
+                                  setFileOverride(item.path, {
+                                    video: {
+                                      ...config.video,
+                                      ...(ov?.video ?? {}),
+                                      ...patch,
+                                      enabled: true,
+                                    },
+                                  })
+                                }
+                              />
+                            )}
 
-                        {modeState === "custom" && cat === "Audio" && (
-                          <AudioPerFileControls
-                            mode={config.mode}
-                            audio={{ ...config.audio, ...(ov?.audio ?? {}), enabled: true }}
-                            zeroGain={zeroGain}
-                            disabled={disabled}
-                            onUpdate={(patch) =>
-                              setFileOverride(item.path, {
-                                audio: {
-                                  ...config.audio,
-                                  ...(ov?.audio ?? {}),
-                                  ...patch,
-                                  enabled: true,
-                                },
-                              })
-                            }
-                          />
-                        )}
+                            {cat === "Audio" && (
+                              <AudioPerFileControls
+                                mode={config.mode}
+                                audio={{ ...config.audio, ...(ov?.audio ?? {}), enabled: true }}
+                                zeroGain={zeroGain}
+                                disabled={disabled}
+                                onUpdate={(patch) =>
+                                  setFileOverride(item.path, {
+                                    audio: {
+                                      ...config.audio,
+                                      ...(ov?.audio ?? {}),
+                                      ...patch,
+                                      enabled: true,
+                                    },
+                                  })
+                                }
+                              />
+                            )}
 
-                        {modeState === "custom" && cat === "Image" && (
-                          <ImagePerFileControls
-                            mode={config.mode}
-                            image={{ ...config.image, ...(ov?.image ?? {}), enabled: true }}
-                            allowUpscale={allowUpscale}
-                            zeroGain={zeroGain}
-                            disabled={disabled}
-                            onUpdate={(patch) =>
-                              setFileOverride(item.path, {
-                                image: {
-                                  ...config.image,
-                                  ...(ov?.image ?? {}),
-                                  ...patch,
-                                  enabled: true,
-                                },
-                              })
-                            }
-                          />
+                            {cat === "Image" && (
+                              <ImagePerFileControls
+                                warningItems={[item]}
+                                mode={config.mode}
+                                image={{ ...config.image, ...(ov?.image ?? {}), enabled: true }}
+                                allowUpscale={allowUpscale}
+                                zeroGain={zeroGain}
+                                disabled={disabled}
+                                onUpdate={(patch) =>
+                                  setFileOverride(item.path, {
+                                    image: {
+                                      ...config.image,
+                                      ...(ov?.image ?? {}),
+                                      ...patch,
+                                      enabled: true,
+                                    },
+                                  })
+                                }
+                              />
+                            )}
+                          </div>
                         )}
                       </div>
                     );
                   })}
                 </Fragment>
               );
-            });
+            })}
+                {renderedCards < totalExpandedCards && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 px-4 py-2.5 text-xs text-slate-600 dark:text-zinc-300">
+                    <span>
+                      {tr(
+                        `Mostrando ${renderedCards} de ${totalExpandedCards} mídias`,
+                        `Showing ${renderedCards} of ${totalExpandedCards} media files`,
+                      )}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRenderBudget((prev) => Math.min(filteredFiles.length, prev + 50))
+                        }
+                        className="px-3 py-1 rounded-lg border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 font-semibold cursor-pointer"
+                      >
+                        {tr("Carregar mais", "Load more")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRenderBudget(filteredFiles.length)}
+                        className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                      >
+                        {tr("Mostrar todas", "Show all")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            );
           })()}
         </div>
 
@@ -1405,6 +2538,7 @@ export function PerFileMediaEditorModal({
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setConfirmReset(false)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-zinc-700">{tr("Cancelar", "Cancel")}</button>
               <button type="button" disabled={disabled} onClick={() => {
+                triggerResetAllSpin();
                 onChange({ ...config, fileOverrides: {} });
                 setConfirmReset(false);
               }} className="rounded-lg bg-emerald-600 px-3 py-2 text-sm text-white">{tr("Restaurar", "Reset")}</button>
@@ -1441,7 +2575,7 @@ function VideoPerFileControls({
 }) {
   const { tr } = useI18n();
   const matchingGpus = matchingGpuEncoders(gpuEncoders, video.codecFamily);
-  const isUsingGpu = video.codecFamily !== "vp9" && video.preferGpu && matchingGpus.length > 0;
+  const isUsingGpu = video.preferGpu && matchingGpus.length > 0;
   const effectiveLongSide = effectiveVideoLongSide(sourceLongSide, video.scaleMode, allowUpscale);
   const effectiveFps =
     video.maxFps != null ? Math.min(sourceFps ?? 30, video.maxFps) : (sourceFps ?? 30);
@@ -1454,6 +2588,27 @@ function VideoPerFileControls({
   const crfZones = getVideoCrfSliderZones(video.codecFamily, isUsingGpu, effectiveLongSide);
   const clampedCrf = Math.min(crfZones.rfMax, Math.max(crfZones.rfMin, video.crfValue));
   const rfSliderValue = crfZones.rfMin + crfZones.rfMax - clampedCrf;
+  const activeGpuForSpec = isUsingGpu
+    ? (video.selectedGpuEncoder && matchingGpus.includes(video.selectedGpuEncoder)
+        ? video.selectedGpuEncoder
+        : matchingGpus[0] ?? null)
+    : null;
+  const presetSpec = getVideoPresetSpec(
+    video.codecFamily,
+    isUsingGpu,
+    activeGpuForSpec,
+    effectiveLongSide,
+  );
+  const clampedPreset = Math.min(presetSpec.max, Math.max(presetSpec.min, video.preset));
+  const presetTag = presetSpec.presetLabels[clampedPreset];
+  const resolveNextDefaultPreset = (
+    nextFamily: VideoCodecFamily,
+    nextGpu: boolean,
+    nextEnc?: string | null,
+  ) => {
+    const nextSpec = getVideoPresetSpec(nextFamily, nextGpu, nextEnc ?? null, effectiveLongSide);
+    return clampedPreset === presetSpec.defaultPreset ? nextSpec.defaultPreset : video.preset;
+  };
   const advanced = mode === "advanced";
 
   const scaleKind =
@@ -1481,14 +2636,16 @@ function VideoPerFileControls({
             onChange={(e) => {
               const nextFamily = e.target.value as VideoCodecFamily;
               const nextGpus = matchingGpuEncoders(gpuEncoders, nextFamily);
-              const nextUsingGpu = nextFamily !== "vp9" && nextGpus.length > 0;
+              const nextUsingGpu = nextGpus.length > 0;
               onUpdate({
                 codecFamily: nextFamily,
                 preferGpu: nextUsingGpu,
                 selectedGpuEncoder: nextGpus[0] ?? null,
                 crfValue: defaultCrf(nextFamily, nextUsingGpu, effectiveLongSide),
+                preset: resolveNextDefaultPreset(nextFamily, nextUsingGpu, nextGpus[0] ?? null),
                 outputContainer:
-                  nextFamily === "hevc" && video.outputContainer === "webm"
+                  (nextFamily === "hevc" || nextFamily === "h264") &&
+                  video.outputContainer === "webm"
                     ? "auto"
                     : video.outputContainer,
               });
@@ -1498,7 +2655,19 @@ function VideoPerFileControls({
             <option value="av1">AV1</option>
             {!PUBLIC_EDITION && <option value="hevc">H.265 / HEVC</option>}
             <option value="vp9">VP9</option>
+            <option value="h264">{tr("H.264 / AVC (Legado)", "H.264 / AVC (Legacy)")}</option>
           </select>
+          {video.codecFamily === "h264" && (
+            <p className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-snug text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
+              <span>
+                {tr(
+                  "H.264 legado comprime menos ou entrega menor qualidade por tamanho que AV1, HEVC e VP9.",
+                  "Legacy H.264 compresses less or delivers lower quality per size than AV1, HEVC, and VP9.",
+                )}
+              </span>
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -1564,14 +2733,19 @@ function VideoPerFileControls({
 
       {advanced ? <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex rounded-lg border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-0.5 text-[11px]">
+          <SlidingPillTrack
+            selection={video.rateMode}
+            indicatorClassName="rounded bg-violet-600 shadow-xs"
+            className="inline-flex rounded-lg border border-slate-200 dark:border-zinc-800 bg-paper dark:bg-zinc-900 p-0.5 text-[11px]"
+          >
             <button
               type="button"
               disabled={disabled}
+              aria-pressed={video.rateMode === "crf"}
               onClick={() => onUpdate({ rateMode: "crf" })}
-              className={`px-2 py-0.5 rounded cursor-pointer ${
+              className={`relative z-10 px-2 py-0.5 rounded transition-colors cursor-pointer ${
                 video.rateMode === "crf"
-                  ? "bg-violet-600 text-white font-semibold"
+                  ? "text-white font-semibold"
                   : "text-slate-600 dark:text-zinc-400"
               }`}
             >
@@ -1580,23 +2754,24 @@ function VideoPerFileControls({
             <button
               type="button"
               disabled={disabled}
+              aria-pressed={video.rateMode === "vbr"}
               onClick={() => onUpdate({ rateMode: "vbr" })}
-              className={`px-2 py-0.5 rounded cursor-pointer ${
+              className={`relative z-10 px-2 py-0.5 rounded transition-colors cursor-pointer ${
                 video.rateMode === "vbr"
-                  ? "bg-violet-600 text-white font-semibold"
+                  ? "text-white font-semibold"
                   : "text-slate-600 dark:text-zinc-400"
               }`}
             >
               VBR
             </button>
-          </div>
+          </SlidingPillTrack>
           <span className="font-semibold text-violet-700 dark:text-violet-300">
             {video.rateMode === "crf" ? `CRF ${clampedCrf}` : `${video.vbrKbps} kbps`}
           </span>
         </div>
 
         {video.rateMode === "vbr" && (!isUsingGpu || (video.selectedGpuEncoder ?? matchingGpus[0])?.includes("nvenc")) && (
-          <label className="inline-flex items-center gap-1.5">
+          <label className="panel-reveal inline-flex items-center gap-1.5">
             <input type="checkbox" checked={video.multipass} disabled={disabled} onChange={(e) => onUpdate({ multipass: e.target.checked })} />
             {isUsingGpu ? "Multipass" : tr("2 passagens", "2-pass")}
           </label>
@@ -1637,6 +2812,82 @@ function VideoPerFileControls({
             onChange={(val) => onUpdate({ vbrKbps: val })}
           />
         )}
+
+        <div className="pt-1.5 border-t border-slate-200/70 dark:border-zinc-800/70 space-y-1">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1 font-medium text-slate-600 dark:text-zinc-300">
+              <span>{tr("Velocidade", "Speed")}</span>
+              <HoverTooltip content={tr(presetSpec.tooltipPt, presetSpec.tooltipEn)}>
+                <HelpCircle className="w-3 h-3 text-slate-400 cursor-help" />
+              </HoverTooltip>
+            </span>
+            <span
+              data-testid="per-file-video-preset-value"
+              className="font-semibold text-violet-700 dark:text-violet-300 tabular-nums"
+            >
+              {clampedPreset}
+              {presetTag ? ` · ${presetTag}` : ""}
+              {presetSpec.isVp9 && clampedPreset === presetSpec.defaultPreset
+                ? tr(" · Padrão", " · Default")
+                : !presetSpec.isVp9 && clampedPreset === presetSpec.defaultPreset
+                  ? tr(" · Equilibrado", " · Balanced")
+                  : ""}
+            </span>
+          </div>
+          <div className="flex items-center gap-1 min-h-5">
+            <div className="relative flex-1 flex items-center min-w-0">
+              <input
+                type="range"
+                aria-label={tr("Velocidade individual do vídeo", "Individual video encoding speed")}
+                data-testid="per-file-video-preset-slider"
+                disabled={disabled}
+                min={presetSpec.min}
+                max={presetSpec.max}
+                value={clampedPreset}
+                onChange={(e) => onUpdate({ preset: Number(e.target.value) })}
+                className="w-full min-w-0 accent-violet-600 cursor-pointer disabled:cursor-not-allowed"
+              />
+              {!presetSpec.isVp9 && (
+                <span aria-hidden="true" className="pointer-events-none absolute inset-x-2 -bottom-0.5">
+                  <span
+                    className="absolute h-1.5 w-0.5 -translate-x-1/2 bg-emerald-600 dark:bg-emerald-400"
+                    style={{
+                      left: `${((presetSpec.defaultPreset - presetSpec.min) / Math.max(1, presetSpec.max - presetSpec.min)) * 100}%`,
+                    }}
+                  />
+                </span>
+              )}
+            </div>
+            <span className="inline-flex w-5 shrink-0">
+              <ResetButton
+                visible={clampedPreset !== presetSpec.defaultPreset}
+                small
+                disabled={disabled}
+                onClick={() => onUpdate({ preset: presetSpec.defaultPreset })}
+              />
+            </span>
+          </div>
+          {presetSpec.isVp9 ? (
+            <div className="mr-6 flex justify-between text-[10px] text-slate-400">
+              <span>{tr("2 (Mais lento)", "2 (Slower)")}</span>
+              <span>{tr("4 (Padrão)", "4 (Default)")}</span>
+            </div>
+          ) : (
+            <div className="mr-6 flex items-center justify-between gap-2 text-[10px] text-slate-400 select-none">
+              <span className="truncate">{tr("Mais lento", "Slower")}</span>
+              <button
+                type="button"
+                data-testid="per-file-video-preset-balanced-label"
+                disabled={disabled}
+                onClick={() => onUpdate({ preset: presetSpec.defaultPreset })}
+                className="shrink-0 px-1.5 py-0.5 -mx-1.5 -my-0.5 rounded font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {tr("Equilibrado", "Balanced")}
+              </button>
+              <span className="truncate text-right">{tr("Mais rápido", "Faster")}</span>
+            </div>
+          )}
+        </div>
       </div> : (
         <QualityPresets category="video" value={video.tier} disabled={disabled} onChange={(tier) => onUpdate({ tier })} />
       )}
@@ -1684,7 +2935,9 @@ function VideoPerFileControls({
             <option value="auto">{tr("Contêiner Auto", "Auto container")}</option>
             <option value="mp4">.mp4</option>
             <option value="mkv">.mkv</option>
-            {video.codecFamily !== "hevc" && <option value="webm">.webm</option>}
+            {video.codecFamily !== "hevc" && video.codecFamily !== "h264" && (
+              <option value="webm">.webm</option>
+            )}
           </select>
         </div>}
 
@@ -1768,7 +3021,7 @@ function VideoPerFileControls({
         </div>}
 
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-zinc-300">
-          {video.codecFamily !== "vp9" && matchingGpus.length > 0 && (() => {
+          {matchingGpus.length > 0 && (() => {
             const activeGpuEncoder =
               video.selectedGpuEncoder && matchingGpus.includes(video.selectedGpuEncoder)
                 ? video.selectedGpuEncoder
@@ -1782,11 +3035,16 @@ function VideoPerFileControls({
                     checked={video.preferGpu}
                     onChange={(e) => {
                       const checked = e.target.checked;
-                      const nextUsingGpu = video.codecFamily !== "vp9" && checked && matchingGpus.length > 0;
+                      const nextUsingGpu = checked && matchingGpus.length > 0;
                       const nextIdealCrf = defaultCrf(video.codecFamily, nextUsingGpu, effectiveLongSide);
                       onUpdate({
                         preferGpu: checked,
                         selectedGpuEncoder: checked ? activeGpuEncoder : video.selectedGpuEncoder,
+                        preset: resolveNextDefaultPreset(
+                          video.codecFamily,
+                          nextUsingGpu,
+                          checked ? activeGpuEncoder : null,
+                        ),
                         ...(video.crfValue === crfZones.idealCrf ? { crfValue: nextIdealCrf } : {}),
                       });
                     }}
@@ -1806,7 +3064,16 @@ function VideoPerFileControls({
                     aria-label={tr("Encoder GPU", "GPU encoder")}
                     disabled={disabled}
                     value={activeGpuEncoder}
-                    onChange={(e) => onUpdate({ selectedGpuEncoder: e.target.value })}
+                    onChange={(e) =>
+                      onUpdate({
+                        selectedGpuEncoder: e.target.value,
+                        preset: resolveNextDefaultPreset(
+                          video.codecFamily,
+                          video.preferGpu,
+                          e.target.value,
+                        ),
+                      })
+                    }
                     className="rounded-lg border border-slate-200 dark:border-zinc-700 bg-paper dark:bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-slate-800 dark:text-zinc-100"
                   >
                     {matchingGpus.map((enc) => (
@@ -1824,7 +3091,7 @@ function VideoPerFileControls({
               {tr("AV1 via CPU · GPU AV1 indisponível", "AV1 via CPU · AV1 GPU unavailable")}
             </span>
           )}
-          {advanced && <label className="inline-flex items-center gap-1.5 cursor-pointer">
+          {advanced && <label className="inline-flex items-center gap-1.5 cursor-pointer" title={tr("Usa o filtro hqdn3d (redução leve) do FFmpeg para suavizar granulação sutil.", "Uses FFmpeg's light hqdn3d filter to smooth subtle grain.")}>
             <input
               type="checkbox"
               disabled={disabled}
@@ -1832,7 +3099,7 @@ function VideoPerFileControls({
               onChange={(e) => onUpdate({ denoise: e.target.checked })}
               className="accent-violet-600"
             />
-            <span>{tr("Antirruído", "Denoise")}</span>
+            <span>{tr("Redução de ruído", "Noise reduction")}</span>
           </label>}
           <label className="inline-flex items-center gap-1.5 cursor-pointer">
             <input
@@ -1869,7 +3136,7 @@ function AudioPerFileControls({
   const clamped = Math.min(zones.max, Math.max(zones.min, audio.bitrateKbps ?? zones.idealValue));
 
   return (
-    <div className="pt-2 border-t border-emerald-500/20 grid grid-cols-1 md:grid-cols-3 gap-3 items-center text-xs">
+    <div className="pt-2 border-t border-emerald-500/20 grid grid-cols-1 md:grid-cols-3 gap-3 items-start text-xs">
       <select
         aria-label={tr("Formato de áudio", "Audio codec")}
         disabled={disabled}
@@ -1914,16 +3181,18 @@ function AudioPerFileControls({
         />
       </div>}
 
-      <label className="inline-flex items-center gap-2 cursor-pointer text-slate-600 dark:text-zinc-300">
-        <input
-          type="checkbox"
-          disabled={disabled}
-          checked={audio.stripMetadata}
-          onChange={(e) => onUpdate({ stripMetadata: e.target.checked })}
-          className="accent-yellow-500"
-        />
-        <span>{tr("Excluir metadados", "Strip metadata")}</span>
-      </label>
+      <div className="flex flex-col gap-2 text-slate-600 dark:text-zinc-300">
+        <label className="inline-flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" disabled={disabled} checked={audio.mono === true}
+            onChange={(e) => onUpdate({ mono: e.target.checked })} className="accent-yellow-500" />
+          <span>{tr("Converter para mono", "Convert to mono")}</span>
+        </label>
+        <label className="inline-flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" disabled={disabled} checked={audio.stripMetadata}
+            onChange={(e) => onUpdate({ stripMetadata: e.target.checked })} className="accent-yellow-500" />
+          <span>{tr("Excluir metadados", "Strip metadata")}</span>
+        </label>
+      </div>
     </div>
   );
 }
@@ -1931,6 +3200,7 @@ function AudioPerFileControls({
 function ImagePerFileControls({
   mode,
   image,
+  warningItems,
   allowUpscale = false,
   zeroGain,
   disabled,
@@ -1938,6 +3208,7 @@ function ImagePerFileControls({
 }: {
   mode: ConfigMode;
   image: MediaConfig["image"];
+  warningItems: readonly InputFileItem[];
   allowUpscale?: boolean;
   zeroGain: boolean;
   disabled: boolean;
@@ -1947,7 +3218,8 @@ function ImagePerFileControls({
   const codec: ImageCodecChoice = image.codec ?? (image.useLegacyWebp ? "webp" : "avif");
   const zones = getImageSliderZones(codec);
   const lossless =
-    codec === "avif" && (Boolean(image.avifLossless) || (image.quality ?? 0) >= 100);
+    (codec === "avif" || codec === "webp") &&
+    (Boolean(image.avifLossless) || (image.quality ?? 0) >= 100);
   const clampedQ = lossless
     ? 100
     : Math.min(
@@ -1963,7 +3235,7 @@ function ImagePerFileControls({
     typeof scaleMode === "object" && "MaxClass" in scaleMode ? scaleMode.MaxClass : "P1080";
 
   return (
-    <div className="pt-2 border-t border-emerald-500/20 grid grid-cols-1 md:grid-cols-3 gap-3 items-center text-xs">
+    <div className="pt-2 border-t border-emerald-500/20 grid grid-cols-1 md:grid-cols-3 gap-3 items-start text-xs">
       <div className="space-y-2">
         <select
           aria-label={tr("Formato de imagem", "Image codec")}
@@ -1975,6 +3247,8 @@ function ImagePerFileControls({
               codec: next,
               useLegacyWebp: next === "webp",
               quality: defaultImageQualityForCodec(next),
+              speed: defaultImageSpeedForCodec(next),
+              denoise: next === "png" ? "off" : (image.denoise ?? "off"),
               avifLossless: false,
             });
           }}
@@ -1985,6 +3259,7 @@ function ImagePerFileControls({
           <option value="jpeg">JPEG</option>
           <option value="png">PNG</option>
         </select>
+        <ImageFormatWarning codec={codec} items={warningItems} />
 
         <div className="flex items-center gap-2">
           <select
@@ -2045,7 +3320,7 @@ function ImagePerFileControls({
       {mode === "basic" ? (
         <QualityPresets category="image" codec={codec} value={image.tier} disabled={disabled} onChange={(tier) => onUpdate({ tier })} />
       ) : (
-        <div className="space-y-1">
+        <div data-testid="per-file-image-quality-col" className="space-y-1">
           <div className="flex justify-between gap-2">
             <span className="text-slate-600 dark:text-zinc-300">
               {codec === "png" ? tr("Nível Zlib", "Zlib level") : tr("Qualidade", "Quality")}
@@ -2080,42 +3355,119 @@ function ImagePerFileControls({
                 ? tr(`Nível ${zones.idealValue} (Ideal)`, `Level ${zones.idealValue} (Ideal)`)
                 : `Q ${zones.idealValue} (Ideal)`
             }
-            rightLabel={codec === "avif" ? tr("100 · Lossless", "100 · Lossless") : undefined}
+            rightLabel={
+              codec === "avif" || codec === "webp"
+                ? tr("100 · Lossless", "100 · Lossless")
+                : undefined
+            }
             onChange={(val) =>
               onUpdate({
                 quality: val,
-                avifLossless: codec === "avif" ? val >= 100 : false,
+                avifLossless: codec === "avif" || codec === "webp" ? val >= 100 : false,
               })
             }
           />
           {lossless && (
             <HoverTooltip
               content={tr(
-                "AVIF Lossless (100% sem perdas de pixels, inclusive em GIFs animados). Arquivos sem perdas comprimem bem menos e JPGs podem ficar maiores que o original.",
-                "AVIF Lossless (zero pixel loss, including animated GIFs). Lossless files achieve much smaller savings and JPGs may become larger than original.",
+                "Sem perdas (100% sem perdas de pixels, inclusive em GIFs animados). Arquivos sem perdas comprimem bem menos e JPGs podem ficar maiores que o original.",
+                "Lossless (zero pixel loss, including animated GIFs). Lossless files achieve much smaller savings and JPGs may become larger than original.",
               )}
             >
               <div className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300 cursor-help">
                 <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
-                <span>{tr("Sem perdas ativo (passe o mouse)", "Lossless active (hover)")}</span>
+                <span>{tr("Sem perdas ativo", "Lossless active")}</span>
               </div>
             </HoverTooltip>
           )}
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-zinc-300">
-        <label className="inline-flex items-center gap-1.5 cursor-pointer">
-          <input
-            type="checkbox"
-            disabled={disabled}
-            checked={image.stripMetadata}
-            onChange={(e) => onUpdate({ stripMetadata: e.target.checked })}
-            className="accent-sky-600"
-          />
-          <span>{tr("Excluir metadados", "Strip metadata")}</span>
-        </label>
+      <div
+        data-testid="per-file-image-speed-col"
+        className="space-y-2 md:border-l md:border-slate-200/70 dark:md:border-zinc-800/70 md:pl-3 pt-2 md:pt-0 border-t md:border-t-0 border-slate-200/70 dark:border-zinc-800/70"
+      >
+        {mode === "advanced" && (codec === "avif" || codec === "webp") && (() => {
+          const speedZones = getImageSpeedSliderZones(codec);
+          const clampedSpeed = Math.min(
+            speedZones.max,
+            Math.max(speedZones.min, image.speed ?? speedZones.idealValue),
+          );
+          return (
+            <div className="space-y-1">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-600 dark:text-zinc-300">{tr("Velocidade", "Speed")}</span>
+                <span className="font-semibold text-sky-700 dark:text-sky-300 tabular-nums">
+                  {clampedSpeed}
+                  {clampedSpeed === speedZones.idealValue ? tr(" · Padrão", " · Default") : ""}
+                </span>
+              </div>
+              <ZoneRangeSlider
+                min={speedZones.min}
+                max={speedZones.max}
+                step={speedZones.step}
+                value={clampedSpeed}
+                defaultValue={speedZones.idealValue}
+                disabled={disabled}
+                accent="sky"
+                idealValue={speedZones.idealValue}
+                idealRange={speedZones.idealRange}
+                dangerLowEnd={speedZones.dangerLowEnd}
+                dangerHighStart={speedZones.dangerHighStart}
+                idealLabel={codec === "avif" ? "5–6 (Ideal)" : "6 (Ideal)"}
+                onChange={(val) => onUpdate({ speed: val })}
+              />
+            </div>
+          );
+        })()}
+
+        <div
+          className={`flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600 dark:text-zinc-300 ${
+            mode === "advanced" && (codec === "avif" || codec === "webp")
+              ? "pt-2 border-t border-slate-200/60 dark:border-zinc-800/60"
+              : ""
+          }`}
+        >
+          {mode === "advanced" && (() => {
+            const dnDisabled = disabled || codec === "png" || lossless;
+            const currentDn: ImageDenoiseLevel = dnDisabled ? "off" : (image.denoise ?? "off");
+            return (
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer"
+                title={tr(
+                  "Aplica redução leve de ruído (melhor manter desativado se a imagem não tiver ruído aparente).",
+                  "Applies light noise reduction (best kept off if the image has no visible noise).",
+                )}
+              >
+                <input
+                  type="checkbox"
+                  disabled={dnDisabled}
+                  checked={currentDn !== "off"}
+                  onChange={(e) => onUpdate({ denoise: e.target.checked ? "light" : "off" })}
+                  className="accent-sky-600 disabled:cursor-not-allowed"
+                />
+                <span>{tr("Redução de ruído", "Noise reduction")}</span>
+              </label>
+            );
+          })()}
+
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              disabled={disabled}
+              checked={image.stripMetadata}
+              onChange={(e) => onUpdate({ stripMetadata: e.target.checked })}
+              className="accent-sky-600"
+            />
+            <span>{tr("Excluir metadados", "Strip metadata")}</span>
+          </label>
+        </div>
       </div>
+      {(codec === "avif" || codec === "webp") && warningItems.some(supportsAnimatedImageControls) && (
+        <div className="md:col-span-3">
+          <AnimatedImageControls image={image} disabled={disabled} lossless={mode === "advanced" && lossless} onChange={onUpdate} />
+        </div>
+      )}
     </div>
   );
 }

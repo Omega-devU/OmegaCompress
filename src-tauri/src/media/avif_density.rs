@@ -50,27 +50,48 @@ pub async fn assess(info: &MediaInfo, probe_json: &str) -> Option<AvifDensity> {
         || info.tile_grid.is_some()
         || !matches!(
             stream.pix_fmt.as_deref(),
-            Some("yuv420p" | "yuv422p" | "yuv444p")
+            Some(
+                "yuv420p"
+                    | "yuv422p"
+                    | "yuv444p"
+                    | "yuvj420p"
+                    | "yuvj422p"
+                    | "yuvj444p"
+                    | "yuv420p10le"
+                    | "yuv422p10le"
+                    | "yuv444p10le"
+                    | "yuv420p12le"
+                    | "yuv422p12le"
+                    | "yuv444p12le"
+                    | "gbrp"
+                    | "gbrp10le"
+                    | "gbrp12le"
+            )
         )
     {
         return None;
     }
     let raw: Value = serde_json::from_str(probe_json).ok()?;
     let tags = &raw["format"]["tags"];
+    let transfer = raw["streams"][0]["color_transfer"].as_str();
+    let is_hdr_transfer = matches!(transfer, Some("smpte2084" | "arib-std-b67"));
+    let is_supported_transfer = transfer.is_none()
+        || matches!(
+            transfer,
+            Some("unknown" | "bt709" | "iec61966-2-1" | "smpte170m" | "gamma22" | "gamma28" | "bt2020-10" | "bt2020-12")
+        );
     if tags["major_brand"] != "avif"
         || tags["compatible_brands"].as_str()?.contains("avis")
         || !raw["stream_groups"].as_array()?.is_empty()
-        || !matches!(
-            raw["streams"][0]["color_transfer"].as_str(),
-            Some("bt709" | "iec61966-2-1" | "smpte170m" | "gamma22" | "gamma28")
-        )
+        || is_hdr_transfer
+        || !is_supported_transfer
     {
         return None;
     }
     let pixels = u64::from(stream.width?) * u64::from(stream.height?);
     // Inspect one compressed packet without decoding pixels. Its size excludes ICC,
-    // EXIF and thumbnails. A positive base quantizer with segmentation off rules
-    // out an all-lossless frame. Ambiguous or unsupported streams stay protected.
+    // EXIF and thumbnails. Lossless frames (base_q_idx == 0) are classified by size
+    // so heavy lossless/12-bit/RGB AVIF files can be re-optimized when beneficial.
     let bin = super::resolve_media_sidecar("ffmpeg").ok()?;
     let mut cmd = tokio::process::Command::new(bin);
     super::configure_tokio_no_window(&mut cmd);
@@ -122,7 +143,8 @@ pub async fn assess(info: &MediaInfo, probe_json: &str) -> Option<AvifDensity> {
             }
         }
     }
-    if quantizer? == 0 || segmented? != 0 {
+    let q = quantizer?;
+    if q != 0 && segmented? != 0 {
         return None;
     }
     classify_size(pixels, packet_size?)
@@ -149,6 +171,11 @@ mod tests {
             Some(AvifDensity::Recompress)
         );
         assert_eq!(classify_size(2_000_001, 475_000), Some(AvifDensity::Sample));
+        // Heavy 2048x2048 lossless/12-bit/RGB AVIF (~1.3 MB) triggers recompression
+        assert_eq!(
+            classify_size(2048 * 2048, 1_300_000),
+            Some(AvifDensity::Recompress)
+        );
         assert_eq!(classify_size(0, 100), None);
     }
 }

@@ -2479,10 +2479,11 @@ dependencies = [
 
 [[package]]
 name = "omegacompress"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crc32fast",
  "flate2",
+ "gif",
  "image",
  "img-parts",
  "libc",

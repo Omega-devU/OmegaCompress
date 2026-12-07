@@ -2,6 +2,9 @@ import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
 import "./index.css";
 import { LanguageProvider } from "./i18n";
+import { installControlPressGuard } from "./utils/controlPress";
+
+installControlPressGuard();
 
 const App = lazy(() => import("./App"));
 const ArchiveViewerWindow = lazy(() =>

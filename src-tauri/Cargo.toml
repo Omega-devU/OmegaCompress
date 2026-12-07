@@ -1,6 +1,6 @@
 [package]
 name = "omegacompress"
-version = "0.6.0"
+version = "0.7.0"
 description = "OmegaCompress — Otimização perceptual de mídia e compactação 7z-zstd"
 authors = ["OmegaCompress"]
 edition = "2021"
@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["process", "rt", "rt-multi-thread", "macros
 tempfile = "3"
 thiserror = "2"
 trash = "5"
+gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["webp", "gif", "png"] }
 img-parts = "0.4"
 flate2 = "1"
